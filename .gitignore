@@ -185,4 +185,15 @@ mdt_compute.slurm
 run_prep.slurm
 run_analysis.slurm
 prep_summary.json
+
+# Variants produced by per-dataset runs: prep summaries are named after the
+# config (prep_summary_<name>.json) and generated batch scripts after the run
+# (run_*_analysis.slurm, run_verify_*.slurm). The exact-name rules above do not
+# catch those, so a normal run left them as untracked noise.
+prep_summary_*.json
+run_*.slurm
+scheduler-*.json
+
+# Statistics outputs written by a run into the working directory.
+stats_*.md
 core

@@ -156,3 +156,76 @@ def test_example_configs_prefect_flow_construction(config_path, monkeypatch):
     # Verify that the engine is correctly initialized with the DAG
     assert engine.dag == dag
     assert engine.config == config
+
+
+# ---------------------------------------------------------------------------
+# The GCAFS verification suite ships as exactly two configs: a short test and
+# the full-period run. They must stay structurally identical (only sampling
+# may differ), otherwise a pass on the short file stops proving anything about
+# the long one.
+# ---------------------------------------------------------------------------
+
+SHORT_VERIFY = "gcafs_verification_short.yaml"
+LONG_VERIFY = "gcafs_verification_6month.yaml"
+
+
+def _examples_dir() -> str:
+    return os.path.join(os.path.dirname(__file__), "..", "docs", "examples")
+
+
+def _verification_dag(filename: str):
+    config = ConfigParser(os.path.join(_examples_dir(), filename))
+    return config, DAGBuilder(config).build()
+
+
+def test_verification_suite_is_two_configs():
+    """Only the short and full-period verification configs exist."""
+    names = {os.path.basename(path) for path in glob.glob(os.path.join(_examples_dir(), "gcafs_verification*.yaml"))}
+    assert names == {SHORT_VERIFY, LONG_VERIFY}
+
+
+def _sampling_free(structure: dict) -> dict:
+    """Drop the keys that are allowed to differ between short and long runs."""
+    return {key: value for key, value in structure.items() if key not in {"files", "dates", "start_date", "end_date", "lead_time", "regions"}}
+
+
+def test_short_and_long_verification_share_structure():
+    """The short run must exercise the same task graph as the full-period run.
+
+    Only sampling may differ (model globs/dates, observation date ranges, the
+    region lists used for figures). Everything else -- data sources and their
+    filters, pairing fan-in, statistics variables/metrics, figure types -- has
+    to match, or a green short run would no longer be evidence about the long
+    one.
+    """
+    short_config, short_dag = _verification_dag(SHORT_VERIFY)
+    long_config, long_dag = _verification_dag(LONG_VERIFY)
+
+    # Data sources: identical names and types.
+    assert set(short_config.config["data"]) == set(long_config.config["data"])
+    for name, details in short_config.config["data"].items():
+        assert details["type"] == long_config.config["data"][name]["type"]
+        short_kwargs = details.get("kwargs") or {}
+        long_kwargs = long_config.config["data"][name].get("kwargs") or {}
+        assert short_kwargs.get("filters") == long_kwargs.get("filters"), f"{name} filters drifted"
+        assert short_kwargs.get("product") == long_kwargs.get("product"), f"{name} product drifted"
+
+    # Pairings: same fan-in (which is what makes them multi-model).
+    short_pairs = {n: sorted(short_dag.predecessors(n)) for n, d in short_dag.nodes(data=True) if d.get("task_type") == "pair_data"}
+    long_pairs = {n: sorted(long_dag.predecessors(n)) for n, d in long_dag.nodes(data=True) if d.get("task_type") == "pair_data"}
+    assert short_pairs == long_pairs
+
+    # Statistics: same variables and metrics per task.
+    def _metric_map(config):
+        return {
+            name: (sorted(details.get("metrics", [])), (details.get("kwargs") or {}).get("obs_var"), (details.get("kwargs") or {}).get("mod_var"))
+            for name, details in (config.config.get("statistics") or {}).items()
+        }
+
+    assert _metric_map(short_config) == _metric_map(long_config)
+
+    # Figures: same plot types (sampling may change regions/savenames).
+    def _plot_types(config):
+        return {name: details.get("type") for name, details in (config.config.get("plots") or {}).items()}
+
+    assert _plot_types(short_config) == _plot_types(long_config)
