@@ -43,8 +43,13 @@ _virtualizarr_keys = {
 
 _mdt_postprocessing_keys = {"isel", "sel", "rename", "scale", "offset"}
 
+# MDT-owned options with a validated schema: they must be mappings, so the
+# arbitrary-string strategy below cannot generate them (load_data rejects a
+# non-mapping ``time_axis`` by design — see FR-021 forecast coordinate roles).
+_schema_owned_keys = _mdt_postprocessing_keys | {"time_axis"}
+
 _non_vz_kwargs = st.dictionaries(
-    keys=st.text(min_size=1, max_size=30).filter(lambda k: k not in _virtualizarr_keys),
+    keys=st.text(min_size=1, max_size=30).filter(lambda k: k not in _virtualizarr_keys and k not in _schema_owned_keys),
     values=st.text(min_size=1, max_size=30),
     min_size=0,
     max_size=5,

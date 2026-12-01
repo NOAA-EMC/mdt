@@ -355,6 +355,16 @@ def test_allocation_with_local_cluster_allowed(_write_yaml):
             "data:\n  m: {type: gefs}\nprep: {bogus: 1}",
             "unknown prep keys",
         ),
+        # bad prep memory limit (must be a Dask memory string)
+        (
+            "data:\n  m: {type: gefs}\nprep: {memory_limit: 24}",
+            "prep.memory_limit must be a Dask memory string",
+        ),
+        # bad prep worker count
+        (
+            "data:\n  m: {type: gefs}\nprep: {workers: 0}",
+            "prep.workers must be a positive integer",
+        ),
         # prep section wrong type
         (
             "data:\n  m: {type: gefs}\nprep: []",

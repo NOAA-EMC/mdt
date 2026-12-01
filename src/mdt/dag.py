@@ -71,13 +71,37 @@ class DAGBuilder:
 
         for name, details in data_cfg.items():
             node_id = f"load_{name}"
+
+            # FR-024 substitute: this dataset aliases another dataset's load
+            # (e.g. ceres_local -> merra2 radiation). No separate load node is
+            # created (one load per physical dataset); pairing references to
+            # this name resolve to the target's load node in _find_node, and
+            # outputs record reference_role='substitute'.
+            substitute = details.get("substitute") or (details.get("options") or {}).get("substitute")
+            if substitute and not (details.get("kwargs") or {}).get("files") and not (details.get("options") or {}).get("files"):
+                self._substitute_aliases = getattr(self, "_substitute_aliases", {})
+                self._substitute_aliases[name] = str(substitute)
+                logger.info("Dataset '%s' aliases substitute load '%s' (reference_role=substitute).", name, substitute)
+                continue
+
             # Type specifies the reader to use from monetio.readers
             dataset_type = details.get("type")
             if not dataset_type:
                 self._record_error(f"data.{name}.type", "required non-empty reader type is missing")
                 continue
 
-            kwargs: dict[str, Any] = dict(details.get("kwargs") or {})
+            # Family registry (feature 002): declared families contribute
+            # reader defaults and option translation; explicit kwargs win.
+            from mdt.families import family_for_dataset, translate_options
+
+            spec = family_for_dataset(details)
+            if spec is not None:
+                kwargs: dict[str, Any] = translate_options(spec, details)
+                # load_data pops this before calling the reader and applies
+                # the family's unit/alias/derivation conventions post-load.
+                kwargs["family"] = spec.name
+            else:
+                kwargs = dict(details.get("kwargs") or {})
             if "use_kerchunk" in details:
                 kwargs["use_kerchunk"] = details.get("use_kerchunk")
             if "kerchunk_file" in details:
@@ -284,6 +308,10 @@ class DAGBuilder:
         str or None
             The node ID if found, else None.
         """
+        # FR-024: substitute aliases resolve to the target dataset's node.
+        aliases = getattr(self, "_substitute_aliases", {})
+        if name in aliases:
+            return self._find_node(aliases[name])
         # Search in reverse order to prioritize downstream/processed nodes
         prefixes = ["plot", "stats", "combine", "pair", "reduction", "save", "load"]
         for p in prefixes:
@@ -315,8 +343,14 @@ class DAGBuilder:
                 continue
 
             target_node = self._find_node(target)
+            # FR-024: substitute references resolve to the target dataset so
+            # engine predecessor matching (by node name) works; provenance
+            # keeps the configured alias via target_name/reference_source.
+            aliases = getattr(self, "_substitute_aliases", {})
+            resolved_target = aliases.get(str(target), target)
+            resolved_sources = [aliases.get(str(s), s) for s in sources]
             source_nodes = []
-            for index, source in enumerate(sources):
+            for index, source in enumerate(resolved_sources):
                 source_node = self._find_node(source)
                 if source_node:
                     source_nodes.append(source_node)
@@ -336,12 +370,18 @@ class DAGBuilder:
                 "method": details.get("method", "interpolate"),
                 "cluster": target_cluster,
                 "kwargs": dict(details.get("kwargs") or {}),
-                "source_names": list(sources),
-                "target_name": target,
+                "source_names": list(resolved_sources),
+                "target_name": resolved_target,
                 "model_dim": details.get("model_dim", "model"),
             }
             if mask:
                 node_attrs["mask"] = mask
+            # FR-024: pairing against a substitute reference records the role
+            # so stats/figures/provenance label it (never presented as CERES).
+            aliases = getattr(self, "_substitute_aliases", {})
+            if str(target) in aliases:
+                node_attrs["reference_role"] = "substitute"
+                node_attrs["reference_source"] = aliases[str(target)]
             self.graph.add_node(node_id, **node_attrs)
 
             for source_node in source_nodes:
@@ -421,6 +461,11 @@ class DAGBuilder:
 
             target_cluster = details.get("cluster", default_cluster)
             kwargs = dict(details.get("kwargs") or {})
+            # Feature 002: region options may sit at task level (preferred) or
+            # inside kwargs (legacy). MONET resolves names -> region lists.
+            for key in ("regions", "region_mask"):
+                if key in details and key not in kwargs:
+                    kwargs[key] = details[key]
             regions = kwargs.get("regions") if kwargs else None
 
             logger.debug(f"Adding statistics node: {node_id} (input={target_parent}, cluster={target_cluster})")
@@ -432,7 +477,8 @@ class DAGBuilder:
                 "kwargs": kwargs,
             }
             if regions:
-                node_attrs["regions"] = list(regions)
+                # Keep "all" as a string for MONET to expand; only copy lists.
+                node_attrs["regions"] = list(regions) if isinstance(regions, (list, tuple)) else regions
             self.graph.add_node(node_id, **node_attrs)
 
             logger.debug(f"Adding edge: {target_parent} -> {node_id}")
@@ -454,17 +500,33 @@ class DAGBuilder:
                 self._record_error(f"plots.{name}.input", "required task reference is missing")
                 continue
 
-            target_parent = self._find_node(input_data)
-
-            if not target_parent:
-                self._record_error(f"plots.{name}.input", f"reference '{input_data}' does not resolve to a task")
+            # Multi-input figures (a scorecard over several statistics tasks)
+            # list their references; every reference becomes an edge and the
+            # executor hands the plot a name-keyed mapping.
+            references = list(input_data) if isinstance(input_data, (list, tuple)) else [input_data]
+            target_parents: list[str] = []
+            unresolved = False
+            for reference in references:
+                parent = self._find_node(reference)
+                if not parent:
+                    self._record_error(f"plots.{name}.input", f"reference '{reference}' does not resolve to a task")
+                    unresolved = True
+                    continue
+                target_parents.append(str(parent))
+            if unresolved or not target_parents:
                 continue
+            target_parent = target_parents[0]
 
             target_cluster = details.get("cluster", default_cluster)
             kwargs = dict(details.get("kwargs") or {})
+            # Feature 002: region options may sit at task level (preferred) or
+            # inside kwargs (legacy). MONET resolves names -> region lists.
+            for key in ("regions", "region_mask"):
+                if key in details and key not in kwargs:
+                    kwargs[key] = details[key]
             regions = kwargs.get("regions") if kwargs else None
 
-            logger.debug(f"Adding plotting node: {node_id} (input={target_parent}, cluster={target_cluster})")
+            logger.debug(f"Adding plotting node: {node_id} (input={target_parents}, cluster={target_cluster})")
             node_attrs: dict[str, Any] = {
                 "task_type": "generate_plot",
                 "name": name,
@@ -473,11 +535,15 @@ class DAGBuilder:
                 "kwargs": kwargs,
             }
             if regions:
-                node_attrs["regions"] = list(regions)
+                # Keep "all" as a string for MONET to expand; only copy lists.
+                node_attrs["regions"] = list(regions) if isinstance(regions, (list, tuple)) else regions
+            if len(target_parents) > 1:
+                node_attrs["input_names"] = [str(reference) for reference in references]
             self.graph.add_node(node_id, **node_attrs)
 
-            logger.debug(f"Adding edge: {target_parent} -> {node_id}")
-            self.graph.add_edge(target_parent, node_id)
+            for parent in target_parents:
+                logger.debug(f"Adding edge: {parent} -> {node_id}")
+                self.graph.add_edge(parent, node_id)
 
     def _add_reduction_nodes(self) -> None:
         """Adds nodes for calculating data reductions (e.g. mean along dimensions)."""

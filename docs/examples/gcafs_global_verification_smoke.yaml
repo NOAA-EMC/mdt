@@ -1,0 +1,230 @@
+# SMOKE TEST for the global verification figure set (3 days, same structure).
+#
+# Purpose: exercise every figure family -- scorecard, ridgeline, radar, taylor,
+# performance, timeseriesstat, spatial bias, statsmap -- on the real GCAFS
+# sflux stream and the real GHCNh station subset, in minutes instead of hours.
+# Only the model globs (3 days) and the observation date range differ from
+# gcafs_global_verification_20260501_20261031.yaml.
+#
+#   mdt prep   docs/examples/gcafs_global_verification_smoke.yaml
+#   mdt script docs/examples/gcafs_global_verification_smoke.yaml -o run_verify_smoke.slurm
+#   sbatch run_verify_smoke.slurm
+
+data:
+  gcafs_met:
+    type: "gefs"
+    kwargs:
+      files:
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-3]/12/model/atmos/master/gcafs.t12z.sflux.f000.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-3]/12/model/atmos/master/gcafs.t12z.sflux.f006.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-3]/12/model/atmos/master/gcafs.t12z.sflux.f012.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-3]/12/model/atmos/master/gcafs.t12z.sflux.f018.grib2
+      filters:
+        shortName: ["TMP", "DPT", "UGRD", "VGRD", "PRES", "RH"]
+        typeOfFirstFixedSurface: [103, 105, 1]
+      sel:
+        lead_time: [0, 6, 12, 18]
+    zarr_store:
+      enabled: true
+      backend: "icechunk"
+      icechunk_url: "./zarr_stores/gcafs_met_verify_smoke_icechunk"
+      max_scan_attempts: 5
+      network_timeout: 900.0
+      max_concurrent_requests: 8
+
+  # Named *_smoke on purpose: MDT derives the prepared store path from the
+  # dataset name, and sharing `ghcnh_obs` with the six-month config rewrote
+  # that store's metadata with a 3-day fingerprint, throwing away a completed
+  # 184-date cache.
+  ghcnh_obs_smoke:
+    type: "ghcnh"
+    family: ghcnh
+    options:
+      start_date: "2026-05-01"
+      end_date: "2026-05-03"
+      stations_file: "docs/examples/data/ghcnh_ar6_global_stations.txt"
+      variables:
+        - temperature
+        - dew_point_temperature
+        - station_level_pressure
+        - wind_speed
+        - wind_direction
+        - relative_humidity
+      layout: parquet
+
+prep:
+  store_dir: ./zarr_stores
+  summary_file: prep_summary_verify_smoke.json
+
+pairing:
+  pair_gcafs_ghcnh_global:
+    source: "gcafs_met"
+    target: "ghcnh_obs_smoke"
+    method: "bilinear"
+    mask: ipcc_ar6
+    kwargs:
+      time_tolerance: "3h"
+
+statistics:
+  temp_stats:
+    input: "pair_gcafs_ghcnh_global"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "TMP"
+      savename: "smoke_temp_{region}.md"
+  dewpoint_stats:
+    input: "pair_gcafs_ghcnh_global"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "dew_point_temperature"
+      mod_var: "DPT"
+      savename: "smoke_dewpoint_{region}.md"
+  wind_stats:
+    input: "pair_gcafs_ghcnh_global"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "wind_speed"
+      mod_var: "WSPD_10maboveground"
+      savename: "smoke_wind_{region}.md"
+  pressure_stats:
+    input: "pair_gcafs_ghcnh_global"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "station_level_pressure"
+      mod_var: "PRES"
+      savename: "smoke_pressure_{region}.md"
+  humidity_stats:
+    input: "pair_gcafs_ghcnh_global"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "relative_humidity"
+      mod_var: "RH"
+      savename: "smoke_humidity_{region}.md"
+
+plots:
+  scorecard_rmse:
+    input: [temp_stats, dewpoint_stats, wind_stats, pressure_stats, humidity_stats]
+    type: "scorecard"
+    kwargs:
+      value: "rmse"
+      x: "variable"
+      y: "region"
+      cmap: "YlOrRd"
+      lower_is_better: true
+      labels:
+        temp_stats: "T2m (K)"
+        dewpoint_stats: "Td2m (K)"
+        wind_stats: "WSPD (m/s)"
+        pressure_stats: "Psta (Pa)"
+        humidity_stats: "RH (%)"
+      savename: "smoke_scorecard_rmse.png"
+  scorecard_temp_metrics:
+    input: "temp_stats"
+    type: "scorecard"
+    kwargs:
+      x: "metric"
+      y: "region"
+      cmap: "YlOrRd"
+      savename: "smoke_scorecard_temp_metrics.png"
+  ridge_temp_error:
+    input: "pair_gcafs_ghcnh_global"
+    type: "ridgeline"
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "TMP"
+      group_dim: "region"
+      value: "error"
+      x_range: [-12.0, 12.0]
+      savename: "smoke_ridge_temp_error.png"
+  radar_temp:
+    input: "pair_gcafs_ghcnh_global"
+    type: "radar"
+    regions: ["WNA", "ENA", "MED"]
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "TMP"
+      metrics: ["R", "NMB", "NME", "RMSE", "MAE", "d1", "E1"]
+      savename: "smoke_radar_temp_{region}.png"
+  taylor_temp:
+    input: "pair_gcafs_ghcnh_global"
+    type: "taylor"
+    regions: ["WNA", "MED"]
+    kwargs:
+      var1: "temperature"
+      var2: "TMP"
+      label1: "GHCNh"
+      show_error_table: true
+      savename: "smoke_taylor_temp_{region}.png"
+  perf_temp_warm:
+    input: "pair_gcafs_ghcnh_global"
+    type: "performance"
+    regions: ["WNA", "MED"]
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "TMP"
+      thresholds: [283.15, 293.15, 303.15]
+      label: "level"
+      savename: "smoke_perf_temp_{region}.png"
+  timeseries_temp_bias:
+    input: "pair_gcafs_ghcnh_global"
+    type: "timeseriesstat"
+    kwargs:
+      var1: "temperature"
+      var2: "TMP"
+      freq: "1D"
+      savename: "smoke_timeseries_temp.png"
+  temp_bias_maps:
+    input: "pair_gcafs_ghcnh_global"
+    region_mask: ipcc_ar6
+    regions: ["WNA", "ENA"]
+    type: "spatial_bias_scatter"
+    kwargs:
+      savename: "smoke_temp_bias_{region}.png"
+      title: "GCAFS 2m Temperature Bias vs GHCNh"
+      col1: "temperature"
+      col2: "TMP"
+      cbar_kwargs:
+        label: "T Bias (Model - Obs, K)"
+      lon_coord: "longitude"
+      lat_coord: "latitude"
+
+execution:
+  orchestrator: dask
+  dask_interface: hsn0
+  default_cluster: compute
+  clusters:
+    compute:
+      mode: allocation
+    service:
+      mode: local
+      workers: 1
+  allocation:
+    nodes: 1
+    ntasks_per_node: 4
+    cpus_per_task: 8
+    walltime: "00:40:00"
+    account: bil-fire3
+    partition: batch
+    slurm_cluster: c6
+    interface: hsn0
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python
+  prep_allocation:
+    cpus: 4
+    walltime: "02:00:00"
+    account: bil-fire3
+    partition: dtn_f5_f6
+    slurm_cluster: es
+    extra_directives:
+      - "--constraint=f6"
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python

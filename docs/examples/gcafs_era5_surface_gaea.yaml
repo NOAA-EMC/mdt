@@ -1,0 +1,135 @@
+# GCAFS vs ERA5 surface fields on the reference grid — feature 002 US2.
+#
+# ERA5 via the ANONYMOUS public AWS Icechunk archive (no credentials;
+# reader source='aws', pcodec installed). Final ERA5 covers through
+# 2026-06-30; May 2026 GCAFS cycles are inside coverage.
+#
+# Scope note: the available GCAFS output carries surface met fields only
+# (flux product: TMP/DPT @2m, UGRD/VGRD @10m, PRES surface); no upper-air
+# met fields exist in master/pres_a/pres_b (aerosol-only aloft). Per-level
+# comparison machinery (statistics group_by) is implemented and tested for
+# when upper-air model output is available.
+#
+# Stage 1 - PREP:  mdt prep docs/examples/gcafs_era5_surface_gaea.yaml
+# Stage 2 - COMPUTE: mdt script docs/examples/gcafs_era5_surface_gaea.yaml -o run_era5_analysis.slurm
+#                    sbatch run_era5_analysis.slurm
+
+data:
+  gcafs_met:
+    type: "gefs"
+    kwargs:
+      files:
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-7]/12/products/atmos/grib2/1p00/gcafs.t12z.flux.1p00.f0[012]*.grib2
+      filters:
+        shortName: ["TMP", "DPT", "UGRD", "VGRD", "PRES"]
+        typeOfFirstFixedSurface: [103, 105, 1]
+      sel:
+        lead_time: [0, 3, 6, 9, 12, 15, 18, 21]
+    zarr_store:
+      enabled: true
+      backend: "icechunk"
+      icechunk_url: "./zarr_stores/gcafs_met_may_icechunk"
+      max_scan_attempts: 5
+      network_timeout: 300.0
+      max_concurrent_requests: 4
+
+  era5_obs:
+    type: "era5"
+    family: era5
+    options:
+      source: aws            # anonymous public Icechunk (arco = GCS fallback)
+      variables: ["temperature_2m", "dewpoint_temperature_2m", "u_wind_10m", "v_wind_10m", "surface_pressure"]
+      dates: ["2026-05-01", "2026-10-31"]   # hourly range covering all model valid times
+    # bbox: [-130.0, 20.0, -60.0, 55.0]     # CONUS (west, south, east, north)
+    # REMOTE: prep materializes real local zarr; compute never touches AWS.
+
+prep:
+  store_dir: ./zarr_stores
+  summary_file: prep_summary_era5.json
+
+pairing:
+  pair_gcafs_era5:
+    source: "gcafs_met"
+    target: "era5_obs"
+    method: "bilinear"       # model 1-deg -> ERA5 0.25-deg reference grid
+
+statistics:
+  temp_stats:
+    input: "pair_gcafs_era5"
+    metrics: ["rmse", "mb", "mae", "r2"]
+    kwargs:
+      obs_var: "temperature_2m"
+      mod_var: "TMP"
+      savename: "gcafs_era5_temp_stats.md"
+  dewpoint_stats:
+    input: "pair_gcafs_era5"
+    metrics: ["rmse", "mb", "mae", "r2"]
+    kwargs:
+      obs_var: "dewpoint_temperature_2m"
+      mod_var: "DPT"
+      savename: "gcafs_era5_dewpoint_stats.md"
+  uwind_stats:
+    input: "pair_gcafs_era5"
+    metrics: ["rmse", "mb", "mae", "r2"]
+    kwargs:
+      obs_var: "u_wind_10m"
+      mod_var: "UGRD"
+      savename: "gcafs_era5_uwind_stats.md"
+  vwind_stats:
+    input: "pair_gcafs_era5"
+    metrics: ["rmse", "mb", "mae", "r2"]
+    kwargs:
+      obs_var: "v_wind_10m"
+      mod_var: "VGRD"
+      savename: "gcafs_era5_vwind_stats.md"
+  pressure_stats:
+    input: "pair_gcafs_era5"
+    metrics: ["rmse", "mb", "mae", "r2"]
+    kwargs:
+      obs_var: "surface_pressure"
+      mod_var: "PRES"
+      savename: "gcafs_era5_pressure_stats.md"
+
+plots:
+  temp_spatial:
+    input: "pair_gcafs_era5"
+    type: "spatial_bias"
+    kwargs:
+      savename: "gcafs_era5_temp_spatial.png"
+      title: "GCAFS vs ERA5 2m Temperature Bias"
+      col1: "temperature_2m"
+      col2: "TMP"
+      cbar_kwargs:
+        label: "T Bias (Model - Obs, K)"
+      lon_coord: "longitude"
+      lat_coord: "latitude"
+
+execution:
+  orchestrator: dask
+  dask_interface: hsn0
+  default_cluster: compute
+  clusters:
+    compute:
+      mode: allocation
+    service:
+      mode: local
+      workers: 1
+  allocation:
+    nodes: 1
+    ntasks_per_node: 4
+    cpus_per_task: 8
+    walltime: "00:30:00"
+    account: bil-fire3
+    partition: batch
+    slurm_cluster: c6
+    interface: hsn0
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python
+  prep_allocation:
+    cpus: 4
+    walltime: "01:00:00"
+    account: bil-fire3
+    partition: dtn_f5_f6
+    slurm_cluster: es
+    extra_directives:
+      - "--constraint=f6"
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python

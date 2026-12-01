@@ -37,13 +37,14 @@ data:
     # local zarr (./zarr_stores/gefs_model_prep.zarr). The compute stage
     # never touches S3. No zarr_store/icechunk references needed here.
 
-  gcafs_met_model:
+  gcafs_model:
     type: "gefs"
     kwargs:
-      files: /gpfs/f6/bil-fire3/scratch/Barry.Baker/tmp/gefs*/12/chem/pgrb2ap25/*.grib2
+      # GCAFS output moved to world-shared (scratch copy removed 2026-11).
+      files: /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050*/12/model/atmos/master/gcafs.t12z.master.f*.grib2
       filters:
         typeOfFirstFixedSurface: 10
-        shortName: "totAOD550"
+        shortName: ["totAOD550"]
       sel:
         lead_time: [0, 3, 6, 9, 12, 15, 18, 21]
     # LOCAL source (files already on shared GPFS): prep creates icechunk
@@ -58,24 +59,20 @@ data:
       max_scan_attempts: 5
       network_timeout: 300.0
       max_concurrent_requests: 4
-  gcafs_model:
+
+  gcafs_sflux:
     type: "gefs"
     kwargs:
-      files: /gpfs/f6/bil-fire3/scratch/Barry.Baker/tmp/gefs*/12/chem/pgrb2ap25/*.grib2
-      filters:
-        typeOfFirstFixedSurface: 10
-        shortName: "totAOD550"
+      files: /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050*/12/model/atmos/master/gcafs.t12z.sflux.f*.grib2
       sel:
         lead_time: [0, 3, 6, 9, 12, 15, 18, 21]
-    # LOCAL source (files already on shared GPFS): prep creates icechunk
-    # VIRTUAL REFERENCES (byte-range pointers into the original files) — no
-    # decode/copy of the data. The compute stage reads through the references
-    # on demand. Icechunk references are only used for local files; remote
-    # data is always materialized as real local zarr.
+    # Radiation stream kept as its own dataset with its own store (FR-016:
+    # distinct datasets must not share a store). Meteorological evaluation
+    # against this stream is covered by the feature-002 examples.
     zarr_store:
       enabled: true
       backend: "icechunk"
-      icechunk_url: "./zarr_stores/gcafs_aerosol_icechunk"
+      icechunk_url: "./zarr_stores/gcafs_sflux_icechunk"
       max_scan_attempts: 5
       network_timeout: 300.0
       max_concurrent_requests: 4

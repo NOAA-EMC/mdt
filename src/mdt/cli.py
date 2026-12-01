@@ -120,16 +120,21 @@ def main() -> None:
             logger.info("Preparing datasets (retrieval only; analysis stages are not executed)")
             results = run_prep(config, force=args.force)
 
-            counts = {"retrieved": 0, "cached": 0, "failed": 0}
+            counts = {"retrieved": 0, "cached": 0, "failed": 0, "gated": 0}
             for result in results:
                 counts[result["status"]] += 1
                 line = f"{result['dataset']}: {result['status']} -> {result['store_path']}"
                 if result.get("error"):
                     line += f" ({result['error']})"
+                if result.get("reason"):
+                    line += f" ({result['reason']})"
                 if result.get("warning"):
                     line += f" [warning: {result['warning']}]"
                 print(line)
-            print(f"PREP SUMMARY: {counts['retrieved']} retrieved, {counts['cached']} cached, {counts['failed']} failed")
+            summary = f"PREP SUMMARY: {counts['retrieved']} retrieved, {counts['cached']} cached, {counts['failed']} failed"
+            if counts["gated"]:
+                summary += f", {counts['gated']} gated"
+            print(summary)
 
             summary_file = (config.config.get("prep") or {}).get("summary_file")
             if summary_file:
@@ -176,6 +181,14 @@ def main() -> None:
             # Try building the DAG as well, to catch reference errors
             builder = DAGBuilder(config)
             builder.build()
+            # Informational access-readiness report (feature 002 FR-027).
+            from mdt.prep import readiness_report
+
+            for entry in readiness_report(config):
+                line = f"READINESS {entry['dataset']}: {entry['state']} ({entry['reason']})"
+                if entry.get("hint"):
+                    line += f" — {entry['hint']}"
+                print(line)
             print(f"SUCCESS: Configuration '{args.config_path}' is valid.")
         except Exception as e:
             if args.debug:

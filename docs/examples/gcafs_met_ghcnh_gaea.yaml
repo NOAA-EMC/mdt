@@ -1,0 +1,137 @@
+# GCAFS surface meteorology vs GHCNh stations — feature 002 US1 (live).
+#
+# GHCNh (s3://noaa-ghcnh-pds, anonymous) is NOAA's next-generation hourly
+# surface dataset REPLACING ISD/ISH. Unlike the ISD archive (ends 2025),
+# GHCNh covers 2026 with daily updates (~few-day lag) — so this is the live
+# replacement for the blocked gcafs_met_ish.yaml workflow.
+# Verified 2026-11-25: May 1-7 2026 window, NE box → 290 stations.
+#
+# Obs variables (reader sets units; family normalizes to K/Pa):
+#   temperature / dew_point_temperature (degC), wind_speed (m/s),
+#   sea_level_pressure (hPa). u/v components derived via monet wsdir2uv.
+#   Pressure comparison omitted: GHCNh US ASOS stations report SLP (not
+#   station pressure), which is not the model PRES quantity.
+#
+# Stage 1 - PREP:  mdt prep docs/examples/gcafs_met_ghcnh_gaea.yaml
+# Stage 2 - COMPUTE: mdt script docs/examples/gcafs_met_ghcnh_gaea.yaml -o run_ghcnh_analysis.slurm
+#                    sbatch run_ghcnh_analysis.slurm
+
+data:
+  gcafs_met:
+    type: "gefs"
+    kwargs:
+      # Same field set/store as gcafs_era5_surface_gaea.yaml (shared cache).
+      files:
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-7]/12/products/atmos/grib2/1p00/gcafs.t12z.flux.1p00.f0[012]*.grib2
+      filters:
+        shortName: ["TMP", "DPT", "UGRD", "VGRD", "PRES"]
+        typeOfFirstFixedSurface: [103, 105, 1]
+      sel:
+        lead_time: [0, 3, 6, 9, 12, 15, 18, 21]
+    zarr_store:
+      enabled: true
+      backend: "icechunk"
+      icechunk_url: "./zarr_stores/gcafs_met_may_icechunk"
+      max_scan_attempts: 5
+      network_timeout: 300.0
+      max_concurrent_requests: 4
+
+  ghcnh_obs:
+    type: "ghcnh"
+    family: ghcnh
+    options:
+      dates: ["2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04",
+              "2026-05-05", "2026-05-06", "2026-05-07"]
+      # box order: [latmin, lonmin, latmax, lonmax] — Northeast US.
+      box: [39.0, -78.0, 43.0, -70.0]
+      variables: ["temperature", "dew_point_temperature", "wind_speed", "wind_direction"]
+      layout: parquet     # compact per-station-year files (~MB vs tens of MB psv)
+    # REMOTE: prep materializes real local zarr; compute never touches S3.
+
+prep:
+  store_dir: ./zarr_stores
+  summary_file: prep_summary_ghcnh.json
+
+pairing:
+  pair_gcafs_ghcnh:
+    source: "gcafs_met"
+    target: "ghcnh_obs"
+    method: "bilinear"
+    kwargs:
+      time_tolerance: "90min"
+
+statistics:
+  temp_stats:
+    input: "pair_gcafs_ghcnh"
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "TMP"
+      savename: "gcafs_ghcnh_temp_stats.md"
+  dewpoint_stats:
+    input: "pair_gcafs_ghcnh"
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "dew_point_temperature"
+      mod_var: "DPT"
+      savename: "gcafs_ghcnh_dewpoint_stats.md"
+  wind_stats:
+    input: "pair_gcafs_ghcnh"
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "wind_speed"
+      mod_var: "WSPD_10maboveground"
+      savename: "gcafs_ghcnh_wind_stats.md"
+
+plots:
+  temp_spatial:
+    input: "pair_gcafs_ghcnh"
+    type: "spatial_bias_scatter"
+    kwargs:
+      savename: "gcafs_ghcnh_temp_spatial.png"
+      title: "GCAFS vs GHCNh 2m Temperature Bias"
+      col1: "temperature"
+      col2: "TMP"
+      cbar_kwargs:
+        label: "T Bias (Model - Obs, K)"
+      lon_coord: "longitude"
+      lat_coord: "latitude"
+  wind_scatter:
+    input: "pair_gcafs_ghcnh"
+    type: "scatter"
+    kwargs:
+      var1: "wind_speed"
+      var2: "WSPD_10maboveground"
+      savename: "gcafs_ghcnh_wind_scatter.png"
+      title: "GCAFS vs GHCNh 10m Wind Speed"
+      alpha: 0.5
+
+execution:
+  orchestrator: dask
+  dask_interface: hsn0
+  default_cluster: compute
+  clusters:
+    compute:
+      mode: allocation
+    service:
+      mode: local
+      workers: 1
+  allocation:
+    nodes: 1
+    ntasks_per_node: 4
+    cpus_per_task: 8
+    walltime: "00:30:00"
+    account: bil-fire3
+    partition: batch
+    slurm_cluster: c6
+    interface: hsn0
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python
+  prep_allocation:
+    cpus: 4
+    walltime: "01:00:00"
+    account: bil-fire3
+    partition: dtn_f5_f6
+    slurm_cluster: es
+    extra_directives:
+      - "--constraint=f6"
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python

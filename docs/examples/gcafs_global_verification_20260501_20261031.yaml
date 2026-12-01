@@ -1,0 +1,373 @@
+# GCAFS GLOBAL meteorological evaluation, 1 May 2026 -> 31 Oct 2026,
+# with the full verification figure set (feature 002 US9 + verification figures).
+#
+# !!! ARCHIVE REALITY CHECK !!!
+# The GCAFS archive on /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs holds
+# cycles gcafs.20260501 .. gcafs.20261031 ONLY. There is no November cycle, so
+# "May -> November" is delivered as 1 May -> 31 Oct (184 days, the complete
+# archive). Extending past that requires new model output, not a config change.
+#
+# SOURCE STREAM: model/atmos/master/gcafs.t12z.sflux.f*.grib2 (0.25 degree).
+# This is the only stream carrying the full surface field set:
+#   TMP/DPT @2m, UGRD/VGRD @10m, PRES surface, RH @2m, APCP, GUST,
+#   DSWRF/DLWRF, TMAX/TMIN, VIS, CAPE/CIN, TCDC.
+# It costs ~460 MB/file, so the glob is deliberately tight: 4 leads/day
+# (f000/f006/f012/f018) x 184 days = 736 files, ingested as icechunk VIRTUAL
+# REFERENCES (nothing is copied; only the selected GRIB messages are read).
+# 12z cycle only: 12-hourly initialisations are highly correlated, so a second
+# cycle buys little independence for double the I/O.
+#
+# OBS: GHCNh global station subset from stations_file (1 station ID/line) --
+#   1,063 stations covering all 58 IPCC AR6 regions (max 20/region).
+# REGIONS: MONET's vendored ipcc_ar6 mask supplies the label variable at pairing
+#   and the region list for statistics and figures.
+#
+# FIGURES (see docs/examples.md for the family table):
+#   * 5 x 58 regional statistics tables (T, Td, wind, station pressure, RH)
+#   * scorecard: region x variable, coloured by RMSE and by bias
+#   * ridgeline: error distribution per region (all 58 in one figure)
+#   * radar: normalized skill per region (12 representative regions)
+#   * Taylor diagrams: per region (12 representative regions)
+#   * performance diagrams: 2 m temperature exceedance at 4 thresholds
+#   * timeseries statistics: domain-mean bias through time
+#   * spatial bias maps: per region scatter-bias panels
+#
+# NOT AVAILABLE YET (documented, not silently dropped):
+#   * APCP vs station precipitation -- GCAFS APCP is a 6-hourly accumulator
+#     while GHCNh precipitation is hourly, so the event windows do not align;
+#     a correct comparison needs accumulation-window metadata from the model.
+#     Performance diagrams therefore use instantaneous temperature exceedance.
+#   * radiation -- needs the SURFRAD/SOLRAD sites (see gcafs_surfrad_gaea.yaml).
+#   * gridded-observation statistics maps -- see
+#     gcafs_global_era5_statsmaps_20260501_20261031.yaml.
+#
+# Stage 1 - PREP (DTN; scans 736 GRIBs):
+#   mdt prep docs/examples/gcafs_global_verification_20260501_20261031.yaml
+# Stage 2 - COMPUTE (one fixed allocation):
+#   mdt script docs/examples/gcafs_global_verification_20260501_20261031.yaml -o run_global_verification.slurm
+#   sbatch run_global_verification.slurm
+
+data:
+  gcafs_met:
+    type: "gefs"
+    kwargs:
+      files:
+        # --- May 2026 ---
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202605[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f000.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202605[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f006.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202605[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f012.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202605[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f018.grib2
+        # --- June 2026 ---
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202606[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f000.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202606[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f006.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202606[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f012.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202606[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f018.grib2
+        # --- July 2026 ---
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202607[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f000.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202607[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f006.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202607[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f012.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202607[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f018.grib2
+        # --- August 2026 ---
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202608[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f000.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202608[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f006.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202608[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f012.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202608[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f018.grib2
+        # --- September 2026 ---
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202609[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f000.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202609[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f006.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202609[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f012.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202609[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f018.grib2
+        # --- October 2026 ---
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202610[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f000.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202610[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f006.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202610[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f012.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202610[0-3][0-9]/12/model/atmos/master/gcafs.t12z.sflux.f018.grib2
+      filters:
+        shortName: ["TMP", "DPT", "UGRD", "VGRD", "PRES", "RH"]
+        # 105 = 2 m above ground, 103 = 10 m above ground, 1 = surface.
+        typeOfFirstFixedSurface: [103, 105, 1]
+      sel:
+        lead_time: [0, 6, 12, 18]
+    zarr_store:
+      enabled: true
+      backend: "icechunk"
+      icechunk_url: "./zarr_stores/gcafs_met_global_verify_icechunk"
+      max_scan_attempts: 5
+      network_timeout: 900.0
+      max_concurrent_requests: 8
+
+  ghcnh_obs:
+    type: "ghcnh"
+    family: ghcnh
+    options:
+      start_date: "2026-05-01"
+      end_date: "2026-10-31"
+      # Globally stratified subset (<=20 stations per AR6 region), generated
+      # with MONET's ipcc_ar6 mask. One station ID per line.
+      stations_file: "docs/examples/data/ghcnh_ar6_global_stations.txt"
+      variables:
+        - temperature
+        - dew_point_temperature
+        - station_level_pressure
+        - wind_speed
+        - wind_direction
+        - relative_humidity
+      layout: parquet
+
+prep:
+  store_dir: ./zarr_stores
+  summary_file: prep_summary_global_verify.json
+  # A six-month station record (184 days x ~1,063 stations) materializes to
+  # more than the 8 GB default Dask worker limit in a single save task, which
+  # the scheduler refuses to schedule. One worker with real headroom is both
+  # sufficient and honest about the footprint.
+  memory_limit: "24GB"
+  workers: 1
+  threads_per_worker: 4
+
+pairing:
+  pair_gcafs_ghcnh_global:
+    source: "gcafs_met"
+    target: "ghcnh_obs"
+    method: "bilinear"
+    # MONET attaches the AR6 region label here (single source of truth).
+    mask: ipcc_ar6
+    kwargs:
+      time_tolerance: "3h"
+
+statistics:
+  # ---- One table per region per variable -------------------------------
+  temp_stats:
+    input: "pair_gcafs_ghcnh_global"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "TMP"
+      savename: "gcafs_global_verify_temp_{region}.md"
+  dewpoint_stats:
+    input: "pair_gcafs_ghcnh_global"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "dew_point_temperature"
+      mod_var: "DPT"
+      savename: "gcafs_global_verify_dewpoint_{region}.md"
+  wind_stats:
+    input: "pair_gcafs_ghcnh_global"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "wind_speed"
+      mod_var: "WSPD_10maboveground"
+      savename: "gcafs_global_verify_wind_{region}.md"
+  pressure_stats:
+    input: "pair_gcafs_ghcnh_global"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      # GHCNh station_level_pressure is the model's surface PRES quantity;
+      # sea_level_pressure would need a model SLP field (not in sflux).
+      obs_var: "station_level_pressure"
+      mod_var: "PRES"
+      savename: "gcafs_global_verify_pressure_{region}.md"
+  humidity_stats:
+    input: "pair_gcafs_ghcnh_global"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "relative_humidity"
+      mod_var: "RH"
+      savename: "gcafs_global_verify_humidity_{region}.md"
+
+plots:
+  # ---- Scorecards: region x variable, one per metric -------------------
+  scorecard_rmse:
+    input: [temp_stats, dewpoint_stats, wind_stats, pressure_stats, humidity_stats]
+    type: "scorecard"
+    kwargs:
+      value: "rmse"
+      x: "variable"
+      y: "region"
+      cmap: "YlOrRd"
+      center: 0.0
+      lower_is_better: true
+      labels:
+        temp_stats: "T2m (K)"
+        dewpoint_stats: "Td2m (K)"
+        wind_stats: "WSPD (m/s)"
+        pressure_stats: "Psta (Pa)"
+        humidity_stats: "RH (%)"
+      title: "GCAFS 6-month skill by AR6 region (RMSE)"
+      savename: "gcafs_global_verify_scorecard_rmse.png"
+  scorecard_bias:
+    input: [temp_stats, dewpoint_stats, wind_stats, pressure_stats, humidity_stats]
+    type: "scorecard"
+    kwargs:
+      value: "mb"
+      x: "variable"
+      y: "region"
+      cmap: "RdBu_r"
+      center: 0.0
+      labels:
+        temp_stats: "T2m (K)"
+        dewpoint_stats: "Td2m (K)"
+        wind_stats: "WSPD (m/s)"
+        pressure_stats: "Psta (Pa)"
+        humidity_stats: "RH (%)"
+      title: "GCAFS 6-month bias by AR6 region (model - obs)"
+      savename: "gcafs_global_verify_scorecard_bias.png"
+  # Region x metric scorecard for temperature alone: shows whether a region's
+  # poor RMSE comes from a bias or from scatter.
+  scorecard_temp_metrics:
+    input: "temp_stats"
+    type: "scorecard"
+    kwargs:
+      x: "metric"
+      y: "region"
+      cmap: "YlOrRd"
+      title: "GCAFS 2 m temperature: region x metric"
+      savename: "gcafs_global_verify_scorecard_temp_metrics.png"
+
+  # ---- Ridgeline: error distribution for every region ------------------
+  ridge_temp_error:
+    input: "pair_gcafs_ghcnh_global"
+    type: "ridgeline"
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "TMP"
+      group_dim: "region"
+      value: "error"
+      x_range: [-12.0, 12.0]
+      overlap: 0.6
+      cmap: "coolwarm"
+      title: "GCAFS 2 m temperature error distribution by AR6 region"
+      savename: "gcafs_global_verify_ridge_temp_error.png"
+  ridge_wind_error:
+    input: "pair_gcafs_ghcnh_global"
+    type: "ridgeline"
+    kwargs:
+      obs_var: "wind_speed"
+      mod_var: "WSPD_10maboveground"
+      group_dim: "region"
+      value: "error"
+      x_range: [-8.0, 8.0]
+      overlap: 0.6
+      cmap: "viridis"
+      title: "GCAFS 10 m wind speed error distribution by AR6 region"
+      savename: "gcafs_global_verify_ridge_wind_error.png"
+
+  # ---- Radar (spider) charts: normalized skill per region --------------
+  radar_temp:
+    input: "pair_gcafs_ghcnh_global"
+    type: "radar"
+    regions: ["WNA", "ENA", "MED", "EAS", "WAF", "SAS", "SEA", "SAH", "NWS", "NES", "ESAF", "SEAF"]
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "TMP"
+      metrics: ["R", "NMB", "NME", "RMSE", "MAE", "d1", "E1"]
+      title: "GCAFS 2 m temperature normalized skill"
+      savename: "gcafs_global_verify_radar_temp_{region}.png"
+
+  # ---- Taylor diagrams per region --------------------------------------
+  taylor_temp:
+    input: "pair_gcafs_ghcnh_global"
+    type: "taylor"
+    regions: ["WNA", "ENA", "MED", "EAS", "WAF", "SAS", "SEA", "SAH", "NWS", "NES", "ESAF", "SEAF"]
+    kwargs:
+      var1: "temperature"
+      var2: "TMP"
+      label1: "GHCNh"
+      normalize: false
+      show_error_table: true
+      savename: "gcafs_global_verify_taylor_temp_{region}.png"
+
+  # ---- Performance diagrams: 2 m temperature exceedance ----------------
+  # The event is "temperature at or above the threshold" on BOTH sides, which
+  # is an instantaneous quantity on both sides (no accumulation window to
+  # align). Thresholds span a mild warm event through a strong heat event.
+  perf_temp_warm:
+    input: "pair_gcafs_ghcnh_global"
+    type: "performance"
+    regions: ["WNA", "ENA", "MED", "EAS", "WAF", "SAS", "SEA", "SAH", "NWS", "NES", "ESAF", "SEAF"]
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "TMP"
+      thresholds: [283.15, 293.15, 303.15, 313.15]   # 10/20/30/40 degC
+      label: "level"
+      title: "GCAFS warm-event performance (T2m thresholds)"
+      savename: "gcafs_global_verify_perf_temp_warm_{region}.png"
+
+  # ---- Timeseries statistics: domain-mean bias through time ------------
+  timeseries_temp_bias:
+    input: "pair_gcafs_ghcnh_global"
+    type: "timeseriesstat"
+    kwargs:
+      var1: "temperature"
+      var2: "TMP"
+      freq: "1D"
+      title: "GCAFS vs GHCNh 2 m temperature error through time (all stations)"
+      savename: "gcafs_global_verify_timeseries_temp.png"
+  timeseries_wind_bias:
+    input: "pair_gcafs_ghcnh_global"
+    type: "timeseriesstat"
+    kwargs:
+      var1: "wind_speed"
+      var2: "WSPD_10maboveground"
+      freq: "1D"
+      title: "GCAFS vs GHCNh 10 m wind speed error through time (all stations)"
+      savename: "gcafs_global_verify_timeseries_wind.png"
+
+  # ---- Spatial bias panels for a representative region spread ----------
+  temp_bias_maps:
+    input: "pair_gcafs_ghcnh_global"
+    region_mask: ipcc_ar6
+    regions: ["WNA", "ENA", "MED", "EAS", "WAF", "SAS"]
+    type: "spatial_bias_scatter"
+    kwargs:
+      savename: "gcafs_global_verify_temp_bias_{region}.png"
+      title: "GCAFS 2m Temperature Bias vs GHCNh"
+      col1: "temperature"
+      col2: "TMP"
+      cbar_kwargs:
+        label: "T Bias (Model - Obs, K)"
+      lon_coord: "longitude"
+      lat_coord: "latitude"
+
+execution:
+  orchestrator: dask
+  dask_interface: hsn0
+  default_cluster: compute
+  clusters:
+    compute:
+      mode: allocation
+    service:
+      mode: local
+      workers: 1
+  allocation:
+    # 736 model times x ~1,000 stations plus 5 region-wide statistic sweeps
+    # and 60+ figures: one full node, generous walltime.
+    nodes: 1
+    ntasks_per_node: 8
+    cpus_per_task: 24
+    walltime: "06:00:00"
+    account: bil-fire3
+    partition: batch
+    slurm_cluster: c6
+    interface: hsn0
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python
+  prep_allocation:
+    # 736 GRIB2 files (460 MB each); metadata scanned through the .idx files.
+    cpus: 4
+    walltime: "12:00:00"
+    account: bil-fire3
+    partition: dtn_f5_f6
+    slurm_cluster: es
+    extra_directives:
+      - "--constraint=f6"
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python

@@ -82,7 +82,8 @@ _DISPATCH_BLOCKS: dict[str, str] = {
     "generate_plot": (
         "    from mdt.tasks.plotting import generate_plot\n"
         "    generate_plot(name=task_name, plot_type=plot_type,\n"
-        "                  input_data=inputs['input'], kwargs=kwargs)\n"
+        "                  input_data=inputs['input'], kwargs=kwargs,\n"
+        "                  named_inputs=named_inputs)\n"
         "    result = None  # plots are side effects; they are not data artifacts"
     ),
     "calculate_reduction": (
@@ -148,7 +149,10 @@ def _build_wrapper_script(node_id: str, python_executable: str) -> str:  # noqa:
         "    data_dir = decode('%DATA_DIR_B64%')",
         "    input_node_ids = json.loads(decode('%INPUT_NODE_IDS_B64%'))",
         "    from mdt.ecflow_io import load_artifact, save_artifact",
-        "    inputs = {key: load_artifact(data_dir, upstream_id) for key, upstream_id in input_node_ids.items() if key not in ('pairs', 'source')}",
+        "    skip = ('pairs', 'source', 'named')",
+        "    inputs = {key: load_artifact(data_dir, nid) for key, nid in input_node_ids.items() if key not in skip}",
+        "    named_node_ids = input_node_ids.get('named') or {}",
+        "    named_inputs = {key: load_artifact(data_dir, nid) for key, nid in named_node_ids.items()} or None",
         "",
         "    # --- dispatch to the correct MDT task function ---",
     ]
@@ -456,7 +460,18 @@ class EcFlowEngine(Engine):
                     raise ValueError(f"ecFlow task {node_id!r} cannot resolve paired input {source!r}")
                 pairs[source] = matches[0]
             return {"pairs": pairs}
-        if task_type in {"compute_statistics", "generate_plot", "calculate_reduction", "save_data"}:
+        if task_type == "generate_plot":
+            # Multi-input figures (a scorecard over several statistics tasks)
+            # need every upstream artifact, keyed by its config reference.
+            input_names = data.get("input_names")
+            if isinstance(input_names, list) and len(input_names) > 1:
+                if len(predecessors) != len(input_names):
+                    raise ValueError(f"ecFlow task {node_id!r} declares {len(input_names)} inputs but has {len(predecessors)} predecessors")
+                return {"input": predecessors[0], "named": dict(zip(input_names, predecessors, strict=False))}
+            if len(predecessors) != 1:
+                raise ValueError(f"ecFlow task {node_id!r} requires exactly one upstream input")
+            return {"input": predecessors[0]}
+        if task_type in {"compute_statistics", "calculate_reduction", "save_data"}:
             if len(predecessors) != 1:
                 raise ValueError(f"ecFlow task {node_id!r} requires exactly one upstream input")
             return {"input": predecessors[0]}

@@ -319,3 +319,68 @@ def test_multimodel_pairing_skips_fields_without_model_dimension(mocker):
 
     assert result.obs.dims == ("x",)
     assert result.mod.dims == ("experiment", "x")
+
+
+# --- Feature 002: observation-time tolerance (FR-006, data-model.md §4) ---
+
+
+def test_time_tolerance_drops_and_counts():
+    """Obs samples whose nearest model time is beyond tolerance are dropped+counted."""
+    import json
+
+    import pandas as pd
+
+    from mdt.tasks.pairing import _apply_time_tolerance
+
+    # Observations at 00:00 (Δ0), 00:40 (Δ40min), 02:20 (Δ40min to 03z).
+    paired = xr.Dataset(
+        {"pm25_ugm3": ("time", [1.0, 2.0, 3.0]), "tot_pm25": ("time", [1.1, 2.2, 3.3])},
+        coords={"time": pd.to_datetime(["2026-05-01T00:00", "2026-05-01T00:40", "2026-05-01T02:20"])},
+    )
+    model_times = pd.to_datetime(["2026-05-01T00:00", "2026-05-01T03:00"])
+    out = _apply_time_tolerance(paired, model_times, "30min", "eval")
+    assert out.sizes["time"] == 1  # only the exact-match sample survives
+    meta = json.loads(out.attrs["mdt_pairing"])
+    assert meta["n_paired"] == 1
+    assert meta["excluded"]["out_of_time_tolerance"] == 2
+    assert meta["n_paired"] + sum(meta["excluded"].values()) == 3  # invariant
+
+
+def test_time_tolerance_boundary_kept():
+    """A sample exactly at the tolerance boundary is kept."""
+    import pandas as pd
+
+    from mdt.tasks.pairing import _apply_time_tolerance
+
+    paired = xr.Dataset(
+        {"obs": ("time", [1.0])},
+        coords={"time": pd.to_datetime(["2026-05-01T00:30"])},
+    )
+    out = _apply_time_tolerance(paired, pd.to_datetime(["2026-05-01T00:00"]), "30min", "eval")
+    assert out.sizes["time"] == 1
+
+
+# Grid rectilinearization (separable 2-D -> 1-D) and descending-axis sorting
+# live upstream in monet.util.resample._prepare_grid, not in MDT; they are
+# covered by monet's regridder tests. MDT only orchestrates load -> pair ->
+# stats and applies family unit conventions (see test_families.py).
+
+
+def test_pair_data_accepts_time_tolerance_kwarg(mocker):
+    """time_tolerance is consumed by MDT, not forwarded to monet.pair."""
+    import pandas as pd
+
+    from mdt.tasks.pairing import pair_data
+
+    source = xr.Dataset(
+        {"mod": ("time", [1.0, 2.0])},
+        coords={"time": pd.to_datetime(["2026-05-01T00:00", "2026-05-01T03:00"])},
+    )
+    target = xr.Dataset(
+        {"obs": ("time", [1.0])},
+        coords={"time": pd.to_datetime(["2026-05-01T00:10"])},
+    )
+    mocker.patch("mdt.tasks.pairing._ensure_esmf_manager")
+    fake_pair = mocker.patch("monet.util.combinetool.pair", return_value=target)
+    pair_data("eval", "nearest", source, target, {"time_tolerance": "30min"})
+    assert "time_tolerance" not in fake_pair.call_args.kwargs

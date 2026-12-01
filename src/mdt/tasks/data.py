@@ -37,6 +37,57 @@ def _is_unsupported_keyword_type_error(error: TypeError) -> bool:
     return "unexpected keyword argument" in message or "takes no keyword arguments" in message
 
 
+def _load_generic_gridded(name: str, kwargs: Dict[str, Any]) -> xr.Dataset:
+    """Generic gridded NetCDF ingestion with validation (FR-024).
+
+    For sources without a native reader (CERES-class radiation): open
+    user-provided files with xarray, then validate that a time coordinate,
+    spatial coordinates, and at least one requested radiation variable are
+    present. Missing items are named in the error — never a silent empty
+    evaluation.
+    """
+    files = kwargs.get("files")
+    if not files:
+        from mdt.families import CERES_GAP_MESSAGE
+
+        raise ValueError(f"Dataset '{name}': {CERES_GAP_MESSAGE}")
+    patterns = [files] if isinstance(files, (str, os.PathLike)) else list(files)
+    expanded: list[str] = []
+    for item in patterns:
+        p = Path(item).expanduser()
+        matches = sorted(str(m) for m in Path(p.anchor or ".").glob(str(p.relative_to(p.anchor) if p.is_absolute() else p)))
+        expanded.extend(matches if matches else ([str(p)] if p.is_file() else []))
+    expanded = sorted(dict.fromkeys(expanded))
+    if not expanded:
+        raise FileNotFoundError(f"Dataset '{name}': no files found matching {files!r}.")
+
+    open_kwargs = {k: v for k, v in kwargs.items() if k in {"engine", "chunks", "combine", "concat_dim", "decode_times", "parallel"}}
+    if len(expanded) == 1:
+        ds = xr.open_dataset(expanded[0], **{k: v for k, v in open_kwargs.items() if k not in {"combine", "concat_dim", "parallel"}})
+    else:
+        ds = xr.open_mfdataset(expanded, combine=open_kwargs.pop("combine", "by_coords"), **open_kwargs)
+
+    missing: list[str] = []
+    if "time" not in ds.coords and "time" not in ds.dims:
+        missing.append("time coordinate")
+    if not any(c in ds.coords for c in ("lat", "latitude", "y")) or not any(c in ds.coords for c in ("lon", "longitude", "x")):
+        missing.append("spatial coordinates (lat/lon)")
+    variables = kwargs.get("variables")
+    if variables:
+        wanted = [variables] if isinstance(variables, str) else list(variables)
+        absent = [v for v in wanted if v not in ds.data_vars]
+        if absent:
+            missing.append(f"requested radiation variable(s) {absent}")
+    elif not ds.data_vars:
+        missing.append("any data variables")
+    if missing:
+        available = sorted(ds.data_vars)[:12]
+        ds.close()
+        raise ValueError(f"Dataset '{name}': generic gridded file(s) missing {', '.join(missing)}. Available variables: {available}")
+    logger.info("Generic gridded load '%s': %d file(s), vars=%s", name, len(expanded), list(ds.data_vars)[:8])
+    return ds
+
+
 def _expand_local_grib_files(kwargs: Dict[str, Any], dataset_type: str, name: str) -> Dict[str, Any]:
     """Resolve local GRIB file patterns before handing them to MonetIO.
 
@@ -533,6 +584,16 @@ def load_data(
     import monetio
 
     kwargs = dict(kwargs)
+    # Feature 002: the DAG injects the declared family name; it is an MDT
+    # option (never forwarded to the reader). Conventions are applied after
+    # a fresh retrieval only — prepared stores already carry them.
+    family_name = kwargs.pop("family", None)
+    # FR-024: CERES-class radiation has no monetio reader; user-provided
+    # gridded files load through a generic, validated xarray path.
+    if dataset_type == "ceres_local" and not kwargs.get("existing_zarr", False):
+        ds = _load_generic_gridded(name, kwargs)
+        ds = update_history(ds, f"Loaded '{name}' via generic gridded ingestion (ceres_local).")
+        return ds
     kwargs = _expand_local_grib_files(kwargs, dataset_type, name)
     time_axis_policy = kwargs.pop("time_axis", None)
     if time_axis_policy is not None and not isinstance(time_axis_policy, dict):
@@ -542,7 +603,10 @@ def load_data(
     # which never accepts it and would forward it into xr.open_dataset. Only
     # request it for readers whose open_dataset actually declares the parameter,
     # so the rest of the workflow still never has to branch on a pandas view.
-    if _reader_accepts_as_xarray(dataset_type):
+    # Direct existing-store loads never call the reader, so probing its
+    # signature here would needlessly import/register it (and, under a mocked
+    # monetio in tests, leave a stale registry entry that later collides).
+    if not kwargs.get("existing_zarr", False) and _reader_accepts_as_xarray(dataset_type):
         kwargs["as_xarray"] = True
 
     # Extract optional isel / sel dictionary for general dimension subsetting
@@ -597,16 +661,21 @@ def load_data(
                 loaded_obj = _sel_labels(loaded_obj, valid_sel)
                 logger.info("Applied sel subsetting on '%s': %s", name, valid_sel)
 
-        # Dynamically calculate wind speed if U and V wind components are present
+        # Dynamically calculate wind speed if U and V wind components are
+        # present — GRIDDED MODEL data only (y/x dims). Point observation
+        # datasets may carry family-derived u_wind/v_wind; deriving a model-
+        # named WSPD variable on them collides with the real model field at
+        # pairing and silently compares observations against themselves.
         import numpy as np
 
-        if "UGRD" in loaded_obj.variables and "VGRD" in loaded_obj.variables:
+        gridded = "y" in loaded_obj.dims and "x" in loaded_obj.dims
+        if gridded and "UGRD" in loaded_obj.variables and "VGRD" in loaded_obj.variables:
             if "WSPD_10maboveground" not in loaded_obj.variables:
                 loaded_obj["WSPD_10maboveground"] = np.sqrt(loaded_obj["UGRD"] ** 2 + loaded_obj["VGRD"] ** 2)
                 loaded_obj["WSPD_10maboveground"].attrs["long_name"] = "Wind Speed"
                 loaded_obj["WSPD_10maboveground"].attrs["units"] = "m s-1"
                 logger.info("Dynamically calculated 'WSPD_10maboveground' from UGRD and VGRD for '%s'", name)
-        elif "u_wind" in loaded_obj.variables and "v_wind" in loaded_obj.variables:
+        elif gridded and "u_wind" in loaded_obj.variables and "v_wind" in loaded_obj.variables:
             if "WSPD_10maboveground" not in loaded_obj.variables:
                 loaded_obj["WSPD_10maboveground"] = np.sqrt(loaded_obj["u_wind"] ** 2 + loaded_obj["v_wind"] ** 2)
                 loaded_obj["WSPD_10maboveground"].attrs["long_name"] = "Wind Speed"
@@ -928,6 +997,15 @@ def load_data(
                 logger.error("Failed to load existing Zarr store '%s': %s", name, e)
                 raise
 
+    def _finalize(loaded: xr.Dataset | xr.DataArray) -> xr.Dataset | xr.DataArray:
+        """Subsets + family conventions for freshly retrieved data."""
+        loaded = _apply_subsets(loaded)
+        if family_name:
+            from mdt.families import apply_family_conventions, get_family
+
+            loaded = apply_family_conventions(loaded, get_family(str(family_name)))
+        return loaded
+
     # 2. Attempt VirtualiZarr Loading if enabled
     use_virtualizarr = kwargs.get("use_virtualizarr", False) or kwargs.get("use_icechunk", False)
     if use_virtualizarr and not _reader_supports_virtualizarr(dataset_type):
@@ -986,7 +1064,7 @@ def load_data(
             ds = _prefer_xarray_result(ds)
             msg = f"Loaded dataset '{name}' (VirtualiZarr fallback used)."
             ds = update_history(ds, msg)
-            return _apply_subsets(ds)
+            return _finalize(ds)
 
     # 3. Standard Loading Pathway
     try:
@@ -1019,7 +1097,7 @@ def load_data(
         ds = update_history(ds, msg)
 
         logger.info("Successfully loaded dataset '%s'", name)
-        return _apply_subsets(ds)
+        return _finalize(ds)
 
     except Exception as e:
         logger.error("Failed to load dataset '%s': %s", name, e)

@@ -1,0 +1,380 @@
+# GCAFS vs GEFS control member (met) and GEFS-Aerosol (PM2.5) — feature 002.
+#
+# Adds two comparison models to the verification suite:
+#
+#   * GEFS CONTROL MEMBER (`gec00`) for surface meteorology
+#   * GEFS-AEROSOL for particulate matter
+#
+# SOURCE VERIFICATION (probed 2026-12-01 against the public AWS archives)
+# ----------------------------------------------------------------------
+# GEFS:   s3://noaa-gefs-pds holds cycles 2017-01-01 .. present, so the whole
+#         GCAFS period (May-Oct 2026) is covered.
+# GCAFS:  local archive /gpfs/.../gcafs/gcafs.20260501 .. gcafs.20261031.
+#
+# Why `pgrb2s.0p25` for the control member: GEFS publishes three 0.5/0.25 deg
+# streams. `pgrb2a` (13 MB) has TMP/UGRD/VGRD/PRES/RH but NO dewpoint;
+# `pgrb2b` (96 MB) has everything but is ~7x larger; `pgrb2s.0p25` (13 MB) is
+# the only small stream carrying TMP, DPT, UGRD, VGRD, PRES and RH together.
+# For a station comparison that set is exactly what is needed.
+#
+# VARIABLE ALIGNMENT: MDT compares models variable-by-variable, so both must
+# expose the SAME names. monetio's NCEP harmonization already renames GRIB
+# shortNames on BOTH models (TMP -> temperature, DPT -> dew_point_temperature,
+# UGRD -> u_wind, VGRD -> v_wind, PRES -> pressure, RH -> relative_humidity),
+# and MDT derives WSPD_10maboveground from u/v on both. That shared naming IS
+# the alignment mechanism: no per-model rename is applied, because renaming one
+# side back to GRIB shortNames would leave the two models describing the same
+# quantity under different names and the pairing would silently compare a
+# variable against NaN.
+#
+# OBSERVATIONS: GHCNh (same globally stratified 1,063-station subset used by
+# gcafs_global_verification_20260501_20261031.yaml) and OpenAQ PM2.5.
+#
+# SAMPLING: one 12z cycle per day, leads 0/6/12/18, for a two-day-per-month
+# sample. This is an ensemble-control comparison, so a dense sample adds cost
+# without adding independent information; widen `files`/`dates` to expand.
+#
+# Stage 1 - PREP (DTN; GEFS is remote, so this downloads):
+#   mdt prep docs/examples/gcafs_gefs_met_aerosol_verification.yaml
+# Stage 2 - COMPUTE:
+#   mdt script docs/examples/gcafs_gefs_met_aerosol_verification.yaml -o run_gefs_verify.slurm
+#   sbatch run_gefs_verify.slurm
+
+data:
+  # ---------------------------------------------------------------------
+  # GCAFS (local) — canonical variable names.
+  # ---------------------------------------------------------------------
+  gcafs_met:
+    type: "gefs"
+    kwargs:
+      files:
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-2]/12/model/atmos/master/gcafs.t12z.sflux.f000.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-2]/12/model/atmos/master/gcafs.t12z.sflux.f006.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-2]/12/model/atmos/master/gcafs.t12z.sflux.f012.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-2]/12/model/atmos/master/gcafs.t12z.sflux.f018.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026051[5-6]/12/model/atmos/master/gcafs.t12z.sflux.f000.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026051[5-6]/12/model/atmos/master/gcafs.t12z.sflux.f006.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026051[5-6]/12/model/atmos/master/gcafs.t12z.sflux.f012.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026051[5-6]/12/model/atmos/master/gcafs.t12z.sflux.f018.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026060[1-2]/12/model/atmos/master/gcafs.t12z.sflux.f000.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026060[1-2]/12/model/atmos/master/gcafs.t12z.sflux.f006.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026060[1-2]/12/model/atmos/master/gcafs.t12z.sflux.f012.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026060[1-2]/12/model/atmos/master/gcafs.t12z.sflux.f018.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026061[5-6]/12/model/atmos/master/gcafs.t12z.sflux.f000.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026061[5-6]/12/model/atmos/master/gcafs.t12z.sflux.f006.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026061[5-6]/12/model/atmos/master/gcafs.t12z.sflux.f012.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026061[5-6]/12/model/atmos/master/gcafs.t12z.sflux.f018.grib2
+      filters:
+        shortName: ["TMP", "DPT", "UGRD", "VGRD", "PRES", "RH"]
+        typeOfFirstFixedSurface: [103, 105, 1]
+      sel:
+        lead_time: [0, 6, 12, 18]
+    zarr_store:
+      enabled: true
+      backend: "icechunk"
+      icechunk_url: "./zarr_stores/gcafs_met_gefs_verify_icechunk"
+      max_scan_attempts: 5
+      network_timeout: 900.0
+      max_concurrent_requests: 8
+
+  # ---------------------------------------------------------------------
+  # GEFS control member (REMOTE, anonymous AWS). Renamed onto GCAFS names.
+  # ---------------------------------------------------------------------
+  gefs_ctrl:
+    type: "gefs"
+    kwargs:
+      product: "gec00.tHHz.pgrb2s.0p25"    # control member, 0.25 deg surface
+      hour: 12
+      dates: ["2026-05-01", "2026-05-02", "2026-05-15", "2026-05-16",
+              "2026-06-01", "2026-06-02", "2026-06-15", "2026-06-16"]
+      lead_time: [0, 6, 12, 18]
+      source: aws
+      filters:
+        shortName: ["TMP", "DPT", "UGRD", "VGRD", "PRES", "RH"]
+        typeOfFirstFixedSurface: [103, 105, 1]
+      # No `rename`: see VARIABLE ALIGNMENT above — harmonized names are shared
+      # with GCAFS, which is what makes the two models comparable.
+    zarr_store:
+      enabled: true
+      backend: "icechunk"
+      icechunk_url: "./zarr_stores/gefs_ctrl_verify_icechunk"
+      max_scan_attempts: 5
+      network_timeout: 600.0
+      max_concurrent_requests: 4
+
+  # ---------------------------------------------------------------------
+  # GEFS-Aerosol (REMOTE). Already emits tot_pm25_param193 — the same name
+  # GCAFS uses — so no rename is required for the PM2.5 comparison.
+  # ---------------------------------------------------------------------
+  gefs_aer:
+    type: "gefs"
+    kwargs:
+      product: "aerosol"
+      hour: 12
+      dates: ["2026-05-01", "2026-05-02", "2026-05-15", "2026-05-16"]
+      lead_time: [0, 12]
+      source: aws
+      # NOTE: no `filters` here on purpose. GEFS-Aerosol .idx labels (AOTK,
+      # PMTF, PMTC) are wgrib2 names and do NOT match grib2io shortNames, so a
+      # shortName filter matches nothing and yields an empty dataset. The file
+      # is 26 MB, so reading it whole and selecting downstream is cheaper than
+      # guessing filter keys.
+      sel:
+        lead_time: [0, 12]
+    zarr_store:
+      enabled: true
+      backend: "icechunk"
+      icechunk_url: "./zarr_stores/gefs_aer_verify_icechunk"
+      max_scan_attempts: 5
+      network_timeout: 600.0
+      max_concurrent_requests: 4
+
+  # ---------------------------------------------------------------------
+  # Observations
+  # ---------------------------------------------------------------------
+  ghcnh_obs:
+    type: "ghcnh"
+    family: ghcnh
+    options:
+      start_date: "2026-05-01"
+      end_date: "2026-06-16"
+      # Same globally stratified AR6 subset as the global verification config.
+      stations_file: "docs/examples/data/ghcnh_ar6_global_stations.txt"
+      variables:
+        - temperature
+        - dew_point_temperature
+        - station_level_pressure
+        - wind_speed
+        - wind_direction
+        - relative_humidity
+      layout: parquet
+
+  openaq_pm25:
+    type: "openaq_aws"
+    family: openaq
+    options:
+      dates: ["2026-05-01", "2026-05-02", "2026-05-15", "2026-05-16"]
+      siteid: ["1000", "1001", "1002", "1003", "1005", "1006", "1008", "1009"]
+      wide_fmt: true
+
+prep:
+  store_dir: ./zarr_stores
+  summary_file: prep_summary_gefs_verify.json
+  # Six months x ~1,000 stations exceeds the 8 GB default in a single save
+  # task; a station record this long needs headroom.
+  memory_limit: "24GB"
+  workers: 1
+  threads_per_worker: 4
+
+# -------------------------------------------------------------------------
+# Pairings: one per scientific question, each multi-model.
+# -------------------------------------------------------------------------
+pairing:
+  pair_met_multi:
+    sources: ["gcafs_met", "gefs_ctrl"]   # stacked on the `model` dimension
+    target: "ghcnh_obs"
+    method: "bilinear"
+    mask: ipcc_ar6
+    kwargs:
+      time_tolerance: "3h"
+
+  pair_aer_multi:
+    sources: ["gefs_aer"]                 # GCAFS aerosol is out of scope here
+    target: "openaq_pm25"
+    method: "bilinear"
+    kwargs:
+      time_tolerance: "90min"
+
+statistics:
+  # Multi-model + regions returns {model: {region: {metric: value}}}.
+  temp_stats:
+    input: "pair_met_multi"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "temperature"
+      savename: "gefs_verify_temp_{region}.md"
+  dewpoint_stats:
+    input: "pair_met_multi"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "dew_point_temperature"
+      mod_var: "dew_point_temperature"
+      savename: "gefs_verify_dewpoint_{region}.md"
+  wind_stats:
+    input: "pair_met_multi"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "wind_speed"
+      mod_var: "WSPD_10maboveground"
+      savename: "gefs_verify_wind_{region}.md"
+  pressure_stats:
+    input: "pair_met_multi"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "station_level_pressure"
+      mod_var: "pressure"
+      savename: "gefs_verify_pressure_{region}.md"
+  humidity_stats:
+    input: "pair_met_multi"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "relative_humidity"
+      mod_var: "relative_humidity"
+      savename: "gefs_verify_humidity_{region}.md"
+  pm25_stats:
+    input: "pair_aer_multi"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "fac2"]
+    kwargs:
+      obs_var: "pm25_ugm3"
+      mod_var: "tot_pm25_param193"
+      savename: "gefs_verify_pm25_{region}.md"
+
+plots:
+  # Scorecard: region x (variable, model) — the head-to-head summary.
+  scorecard_rmse:
+    input: [temp_stats, dewpoint_stats, wind_stats, pressure_stats, humidity_stats]
+    type: "scorecard"
+    kwargs:
+      value: "rmse"
+      x: "variable"
+      y: "region"
+      cmap: "YlOrRd"
+      lower_is_better: true
+      labels:
+        temp_stats: "T2m (K)"
+        dewpoint_stats: "Td2m (K)"
+        wind_stats: "WSPD (m/s)"
+        pressure_stats: "Psta (Pa)"
+        humidity_stats: "RH (%)"
+      title: "GCAFS vs GEFS control: RMSE by AR6 region"
+      savename: "gefs_verify_scorecard_rmse.png"
+  scorecard_bias:
+    input: [temp_stats, dewpoint_stats, wind_stats, pressure_stats, humidity_stats]
+    type: "scorecard"
+    kwargs:
+      value: "mb"
+      x: "variable"
+      y: "region"
+      cmap: "RdBu_r"
+      labels:
+        temp_stats: "T2m (K)"
+        dewpoint_stats: "Td2m (K)"
+        wind_stats: "WSPD (m/s)"
+        pressure_stats: "Psta (Pa)"
+        humidity_stats: "RH (%)"
+      title: "GCAFS vs GEFS control: bias by AR6 region (model - obs)"
+      savename: "gefs_verify_scorecard_bias.png"
+
+  # Ridgeline: one ridge per region AND model.
+  ridge_temp_error:
+    input: "pair_met_multi"
+    type: "ridgeline"
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "temperature"
+      group_dim: "region"
+      value: "error"
+      x_range: [-12.0, 12.0]
+      overlap: 0.6
+      title: "GCAFS vs GEFS control: 2 m temperature error by region"
+      savename: "gefs_verify_ridge_temp_error.png"
+
+  # Radar: every model as its own series on one chart per region.
+  radar_temp:
+    input: "pair_met_multi"
+    type: "radar"
+    regions: ["WNA", "ENA", "MED", "EAS", "SEA", "SAH"]
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "temperature"
+      metrics: ["R", "NMB", "NME", "RMSE", "MAE", "d1", "E1"]
+      title: "2 m temperature normalized skill"
+      savename: "gefs_verify_radar_temp_{region}.png"
+
+  # Taylor: models overlay on one diagram per region.
+  taylor_temp:
+    input: "pair_met_multi"
+    type: "taylor"
+    regions: ["WNA", "ENA", "MED", "EAS"]
+    kwargs:
+      var1: "temperature"
+      var2: "temperature"
+      label1: "GHCNh"
+      show_error_table: true
+      savename: "gefs_verify_taylor_temp_{region}.png"
+
+  # Performance: warm-event exceedance, one marker set per model.
+  perf_temp_warm:
+    input: "pair_met_multi"
+    type: "performance"
+    regions: ["WNA", "MED", "EAS"]
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "temperature"
+      thresholds: [293.15, 303.15]
+      label: "level"
+      title: "Warm-event performance (T2m thresholds)"
+      savename: "gefs_verify_perf_temp_{region}.png"
+
+  timeseries_temp_bias:
+    input: "pair_met_multi"
+    type: "timeseriesstat"
+    kwargs:
+      var1: "temperature"
+      var2: "temperature"
+      freq: "1D"
+      title: "2 m temperature error through time (all stations, both models)"
+      savename: "gefs_verify_timeseries_temp.png"
+
+  pm25_scatter:
+    input: "pair_aer_multi"
+    type: "scatter"
+    kwargs:
+      var1: "pm25_ugm3"
+      var2: "tot_pm25_param193"
+      title: "GEFS-Aerosol vs OpenAQ PM2.5"
+      alpha: 0.6
+      savename: "gefs_verify_pm25_scatter.png"
+
+execution:
+  orchestrator: dask
+  dask_interface: hsn0
+  default_cluster: compute
+  clusters:
+    compute:
+      mode: allocation
+    service:
+      mode: local
+      workers: 1
+  allocation:
+    nodes: 1
+    ntasks_per_node: 8
+    cpus_per_task: 24
+    walltime: "03:00:00"
+    account: bil-fire3
+    partition: batch
+    slurm_cluster: c6
+    interface: hsn0
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python
+  prep_allocation:
+    cpus: 4
+    walltime: "06:00:00"
+    account: bil-fire3
+    partition: dtn_f5_f6
+    slurm_cluster: es
+    extra_directives:
+      - "--constraint=f6"
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python

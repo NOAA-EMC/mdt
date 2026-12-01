@@ -271,16 +271,26 @@ def test_pair_data_double_check(mocker):
     # Eager run
     res_eager = pair_data("test_eager", "interpolate", ds_eager, ds_eager, {})
 
-    # Lazy run
+    # Lazy run. Feature 002: paired data is materialized once at the pairing
+    # boundary so region/level consumers do not re-execute the upstream graph
+    # (that nested-compute pattern OOM-killed the scheduler). ``materialize:
+    # False`` is the documented escape hatch that preserves laziness.
     res_lazy = pair_data("test_lazy", "interpolate", ds_lazy, ds_lazy, {})
 
-    # Check that the lazy run is still lazy
     import dask.array as darray
 
-    assert isinstance(res_lazy.val.data, darray.Array) or type(res_lazy.val.data).__module__.startswith("cubed")
+    def _is_lazy(obj):
+        arrays = [obj] if isinstance(obj, xr.DataArray) else list(obj.variables.values())
+        return any(isinstance(getattr(a, "data", None), darray.Array) for a in arrays)
+
+    assert not _is_lazy(res_lazy), "pair_data materializes once by default"
+
+    res_deferred = pair_data("test_deferred", "interpolate", ds_lazy, ds_lazy, {"materialize": False})
+    assert _is_lazy(res_deferred), "materialize: False must keep the paired graph lazy"
 
     # Double-Check: Results must be identical after compute
-    xr.testing.assert_allclose(res_eager, res_lazy.compute())
+    xr.testing.assert_allclose(res_eager, res_lazy)
+    xr.testing.assert_allclose(res_eager, res_deferred.compute())
 
     # Check history update
     assert "Paired using method 'interpolate'" in res_eager.attrs["history"]
@@ -343,20 +353,22 @@ def test_compute_statistics_double_check(mocker):
 
 def test_load_data_wind_speed_calculation(mocker):
     """Test that load_data dynamically calculates WSPD_10maboveground from wind components."""
+    # Gridded model layout (y, x): derivation is model-only — point obs with
+    # u/v must not gain a model-named WSPD (see test_families regression).
     # 1. Test with UGRD and VGRD
-    ds1 = xr.Dataset({"UGRD": (("x"), [3.0]), "VGRD": (("x"), [4.0])})
+    ds1 = xr.Dataset({"UGRD": (("y", "x"), [[3.0]]), "VGRD": (("y", "x"), [[4.0]])}, coords={"y": [0.0], "x": [0.0]})
     mocker.patch("monetio.load", return_value=ds1)
     res1 = load_data("test_wind_ugrd", "gfs", {})
     assert "WSPD_10maboveground" in res1.variables
-    np.testing.assert_allclose(res1["WSPD_10maboveground"].values, [5.0])
+    np.testing.assert_allclose(res1["WSPD_10maboveground"].values, [[5.0]])
     assert res1["WSPD_10maboveground"].attrs["units"] == "m s-1"
 
     # 2. Test with u_wind and v_wind
-    ds2 = xr.Dataset({"u_wind": (("x"), [3.0]), "v_wind": (("x"), [4.0])})
+    ds2 = xr.Dataset({"u_wind": (("y", "x"), [[3.0]]), "v_wind": (("y", "x"), [[4.0]])}, coords={"y": [0.0], "x": [0.0]})
     mocker.patch("monetio.load", return_value=ds2)
     res2 = load_data("test_wind_u_wind", "gfs", {})
     assert "WSPD_10maboveground" in res2.variables
-    np.testing.assert_allclose(res2["WSPD_10maboveground"].values, [5.0])
+    np.testing.assert_allclose(res2["WSPD_10maboveground"].values, [[5.0]])
     assert res2["WSPD_10maboveground"].attrs["units"] == "m s-1"
 
 

@@ -1,8 +1,8 @@
 import logging
 import re
-from functools import lru_cache
+import threading
 from pathlib import Path
-from typing import Any, Dict, Union, cast
+from typing import Any, Dict, Optional, Union, cast
 
 import numpy as np
 import pandas as pd
@@ -23,14 +23,24 @@ def _sanitize_region_name(region: str) -> str:
     return re.sub(r"[^a-zA-Z0-9\-.]", "_", region)
 
 
-def _find_region_variable(data: xr.Dataset) -> str:
-    """Find the region label variable in the dataset (added by query_mask)."""
+def _find_region_variable(data: xr.Dataset, preferred: str | None = None) -> str:
+    """Find the region label variable in the dataset (added by query_mask).
+
+    ``preferred`` names the mask variable (``region_mask_name`` from the task
+    config) and wins outright: other string variables can sit on the same grid
+    (GHCNh ships a ``mesh`` character field), and guessing between them would
+    silently group by the wrong column. Without a hint, 0-dimensional string
+    variables are skipped because they are a stored mask *name* rather than
+    labels; the largest remaining label array wins.
+    """
     if not isinstance(data, xr.Dataset):
         raise ValueError("Region filtering requires an xarray Dataset.")
-    for var in data.data_vars:
-        if data[var].dtype == object or data[var].dtype.kind in ("U", "S"):
-            return cast(str, var)
-    raise ValueError("No region label variable found in dataset. Ensure a mask is applied during pairing.")
+    if preferred and preferred in data.data_vars:
+        return str(preferred)
+    candidates = [str(var) for var in data.data_vars if (data[var].dtype == object or data[var].dtype.kind in ("U", "S")) and data[var].ndim > 0]
+    if not candidates:
+        raise ValueError("No region label variable found in dataset. Ensure a mask is applied during pairing.")
+    return max(candidates, key=lambda name: data[name].size)
 
 
 def _filter_by_region(data: xr.Dataset, region_var: str, region_name: str) -> xr.Dataset:
@@ -330,12 +340,18 @@ def generate_plot(
     input_data: Union[xr.Dataset, xr.DataArray, Dict[str, Any]],
     kwargs: Dict[str, Any],
     track: str = "A",
+    named_inputs: Optional[Dict[str, Any]] = None,
 ) -> Any:
     """
     Generate visualizations using the Two-Track Rule.
 
     Track A (Publication): matplotlib + cartopy.
     Track B (Exploration): hvplot / geoviews.
+
+    Aggregate verification figures (scorecard, ridgeline, radar, performance,
+    statsmap) are delegated to :mod:`mdt.tasks.verification_plots`, which builds
+    the long-format tables and calls the monet-plots renderer. They group *by*
+    region, so the per-region loop below must not apply to them.
 
     When a ``regions`` list is present in kwargs, produces one plot per region
     by filtering the input data and substituting ``{region}`` in the savename.
@@ -374,6 +390,14 @@ def generate_plot(
         return value
 
     input_data = normalize(input_data)
+    # Aggregate verification figures own their own grouping and consume either
+    # paired data or statistics results, so they must run before the model-pivot
+    # and per-region logic below.
+    from mdt.tasks.verification_plots import VERIFICATION_PLOT_TYPES, generate_verification_plot
+
+    if plot_type.lower() in VERIFICATION_PLOT_TYPES:
+        return generate_verification_plot(name, plot_type, input_data, kwargs, named_inputs=named_inputs)
+
     model_dim = kwargs.pop("model_dim", input_data.attrs.get("mdt_model_dim", "model") if isinstance(input_data, xr.Dataset) else "model")
     if isinstance(input_data, xr.Dataset) and model_dim in input_data.dims:
         if track == "A" and plot_type.lower() in _OVERLAY_PLOT_TYPES:
@@ -396,7 +420,15 @@ def generate_plot(
                 name=f"{name}_{model}", plot_type=plot_type, input_data=input_data.sel({model_dim: model}), kwargs=model_kwargs, track=track
             )
         return results
+    # Separation of concerns: region definitions live in MONET. Resolve FIRST so
+    # an explicit `regions` list is seen (popping it early would look like
+    # "regions omitted" and expand to every region in the mask).
+    from mdt.tasks.region_masks import resolve_region_options
+
+    kwargs = resolve_region_options(kwargs)
     regions = kwargs.pop("regions", None)
+    # Provenance-only key: must never reach a plot constructor.
+    region_mask_name = kwargs.pop("region_mask_name", None)
 
     if regions:
         if not isinstance(input_data, xr.Dataset):
@@ -404,7 +436,10 @@ def generate_plot(
         savename_template = kwargs.get("savename", f"{name}.png")
         if "{region}" not in savename_template:
             raise ValueError(f"Plot '{name}': savename must contain '{{region}}' placeholder when regions are specified.")
-        region_var = _find_region_variable(input_data)
+        region_var = _find_region_variable(input_data, region_mask_name)
+        # No materialization here: paired data is materialized once at the
+        # pairing boundary. Nested .compute() inside a Dask worker duplicates
+        # the dataset per worker and has taken the scheduler down.
         region_results = []
         for region in regions:
             filtered = _filter_by_region(input_data, region_var, region)
@@ -443,22 +478,48 @@ def _generate_single_plot(
         raise ValueError(f"Unknown track '{track}'. Use 'A' (Static) or 'B' (Interactive).")
 
 
-@lru_cache(maxsize=1)
+_PLOT_MODULES_LOCK = threading.Lock()
+# Mutable state holder: a module-level bool would be narrowed to the literal
+# False by mypy, which then reports the in-lock guard as unreachable.
+_PLOT_MODULE_STATE: Dict[str, bool] = {"loaded": False}
+
+
 def _load_plot_modules() -> None:
-    """Import monet_plots plot modules once per process."""
-    import importlib
-    import pkgutil
+    """Import monet_plots plot modules once per process.
 
-    try:
-        import monet_plots.plots as m_plots
+    The lock covers the import itself: plot tasks run concurrently on worker
+    threads, and two simultaneous first imports of the same module raise
+    ``_DeadlockError`` from the import machinery, which also leaves the module
+    unregistered so later class lookups fail (observed on the global
+    verification run).
+    """
+    # Single check *inside* the lock rather than a double-checked fast path:
+    # the unlocked variant relies on another thread mutating the flag, which
+    # static analysers (correctly, for a single-threaded view) call unreachable.
+    # Acquiring this lock is negligible next to rendering a figure.
+    with _PLOT_MODULES_LOCK:
+        if _PLOT_MODULE_STATE["loaded"]:
+            return
+        import importlib
+        import pkgutil
 
-        for _, module_name, _ in pkgutil.iter_modules(m_plots.__path__):
-            try:
-                importlib.import_module(f"monet_plots.plots.{module_name}")
-            except Exception:
-                logger.debug("Could not import monet_plots plot module %s", module_name, exc_info=True)
-    except Exception:
-        logger.warning("Could not dynamically import monet_plots submodules", exc_info=True)
+        try:
+            # Import the package itself inside the lock: plot modules are also
+            # reached from verification_plots and from monet_plots' own
+            # __init__, so an unguarded first import in another thread is what
+            # triggers the deadlock.
+            import monet_plots  # noqa: F401
+            import monet_plots.plots as m_plots
+
+            for _, module_name, _ in pkgutil.iter_modules(m_plots.__path__):
+                try:
+                    importlib.import_module(f"monet_plots.plots.{module_name}")
+                except Exception:
+                    logger.debug("Could not import monet_plots plot module %s", module_name, exc_info=True)
+        except Exception:
+            logger.warning("Could not dynamically import monet_plots submodules", exc_info=True)
+        finally:
+            _PLOT_MODULE_STATE["loaded"] = True
 
 
 def _find_plot_class(plot_type: str) -> Any:
@@ -486,9 +547,10 @@ def _find_plot_class(plot_type: str) -> Any:
     """
     import sys
 
-    import monet_plots
-
+    # Load (and therefore import monet_plots) before touching the package here:
+    # the load is serialized, so this thread never races another one.
     _load_plot_modules()
+    import monet_plots
 
     # 2. Search for the class inside all loaded monet_plots.plots submodules
     # Standardize types and attributes to be alphanumeric-only for maximum naming flexibility
@@ -499,20 +561,30 @@ def _find_plot_class(plot_type: str) -> Any:
         "spatial": "SpatialImshowPlot",
         "spatial_grid": "SpatialFacetGridPlot",
         "facet_grid": "FacetGridPlot",
+        # The class name does not contain the plot type as a prefix match the
+        # generic scan can rely on, so name it explicitly.
+        "taylor": "TaylorDiagramPlot",
+        "temporal_scorecard": "TemporalScorecardPlot",
     }
     priority_target = priority_map.get(plot_type.lower())
+
+    # Priority classes must be resolved BEFORE the generic name match: several
+    # spatial modules expose a keyword-only ``SpatialPlot`` base class whose
+    # cleaned name equals "spatial", so exact matching would hand back a base
+    # class that cannot accept data.
+    if priority_target:
+        for mod_name, module in list(sys.modules.items()):
+            if mod_name.startswith("monet_plots.plots.") and hasattr(module, priority_target):
+                cls = getattr(module, priority_target)
+                if callable(cls):
+                    logger.debug("Discovered priority plot class '%s' in module '%s' for type '%s'", priority_target, mod_name, plot_type)
+                    return cls
 
     for mod_name, module in list(sys.modules.items()):
         if mod_name.startswith("monet_plots.plots."):
             for attr in dir(module):
                 # Filter to only plotting classes or specific named wrappers
                 if attr.endswith("Plot") or attr in ("Meteogram", "UpperAir", "VerticalSlice", "Windrose"):
-                    if priority_target and attr == priority_target:
-                        cls = getattr(module, attr)
-                        if callable(cls):
-                            logger.debug("Discovered priority plot class '%s' in module '%s' for type '%s'", attr, mod_name, plot_type)
-                            return cls
-
                     cleaned_attr = attr.lower().replace("plot", "").replace("_", "").replace("-", "")
                     if cleaned_attr == cleaned_type or attr.lower() == plot_type.lower():
                         cls = getattr(module, attr)
@@ -815,10 +887,17 @@ def _generate_static_plot(
             "aspect",
             "var1",
             "var2",
+            "normalize",
+            "show_error_table",
+            "comparison_groups",
             "time_col",
             "second_dim",
             "fig",
             "ax",
+            # Spatial coordinate disambiguation when paired data carries both
+            # lat/lon and latitude/longitude aliases (monet-plots geo.identify_coords).
+            "lon_coord",
+            "lat_coord",
         }
         constructor_kwargs = {k: v for k, v in kwargs.items() if k in constructor_keys}
         plot_kwargs = {k: v for k, v in kwargs.items() if k not in constructor_keys}
@@ -861,6 +940,16 @@ def _generate_static_plot(
             modelvar = constructor_kwargs["modelvar"]
             if modelvar in data:
                 data = data[[modelvar]]
+
+        # Scatter: align obs/model NaN patterns so the plot backend's per-array
+        # NaN drop yields equal-length x/y. Radiation/humidity pairs often have
+        # different gaps (QC flags, nighttime, missing leads); without a joint
+        # mask the backend raises "x and y must be the same size".
+        if plot_type == "scatter" and isinstance(data, xr.Dataset):
+            c1, c2 = _get_var_pair({**constructor_kwargs, **plot_kwargs})
+            if isinstance(c1, str) and isinstance(c2, str) and c1 in data and c2 in data:
+                joint = np.isfinite(data[c1]) & np.isfinite(data[c2])
+                data = data.assign({c1: data[c1].where(joint), c2: data[c2].where(joint)})
 
         plot_obj = plot_class(data, **constructor_kwargs)
 

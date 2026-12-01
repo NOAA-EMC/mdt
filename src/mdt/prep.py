@@ -271,9 +271,57 @@ def store_for_dataset(config: "ConfigParser", name: str) -> tuple[str, str]:
 
 
 def dataset_fingerprint(config: "ConfigParser", name: str) -> str:
-    """Fingerprint of a configured dataset's reader type and kwargs."""
+    """Fingerprint of a configured dataset's reader type and effective kwargs.
+
+    Family defaults/options participate (feature 002): changing a family
+    option changes what would be retrieved, so it must invalidate caches.
+    """
+    from mdt.families import family_for_dataset, translate_options
+
     details = config.data[name]
-    return config_fingerprint(details.get("type", ""), dict(details.get("kwargs") or {}))
+    spec = family_for_dataset(details)
+    kwargs = translate_options(spec, details) if spec is not None else dict(details.get("kwargs") or {})
+    return config_fingerprint(details.get("type", ""), kwargs)
+
+
+def readiness_report(config: "ConfigParser") -> List[Dict[str, Any]]:
+    """Evaluate access readiness per configured family (FR-027).
+
+    Runs before any retrieval; probes are local-only (credential files,
+    configured paths — no network I/O). Datasets without a ``family`` key
+    are legacy and always ready. Returns one dict per dataset:
+    ``{dataset, family, state, reason, hint?}``.
+    """
+    from mdt.families import family_for_dataset, translate_options
+
+    entries: List[Dict[str, Any]] = []
+    for name, details in config.data.items():
+        spec = family_for_dataset(details)
+        if spec is None:
+            entries.append({"dataset": name, "family": None, "state": "ready", "reason": "legacy dataset (no family)"})
+            continue
+        options = translate_options(spec, details)
+        readiness = spec.probe(options)
+        entry = {"dataset": name, "family": spec.name, "state": readiness.state, "reason": readiness.reason}
+        if readiness.hint:
+            entry["hint"] = readiness.hint
+        entries.append(entry)
+    return entries
+
+
+def write_readiness(config: "ConfigParser", entries: List[Dict[str, Any]]) -> str:
+    """Persist readiness.json beside the prep stores; return its path."""
+    import json
+    from datetime import datetime, timezone
+
+    store_dir = (config.config.get("prep") or {}).get("store_dir", DEFAULT_STORE_DIR)
+    path = Path(store_dir) / "readiness.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"generated_at": datetime.now(timezone.utc).isoformat(), "families": entries}
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2))
+    tmp.replace(path)
+    return str(path)
 
 
 # -- orchestration ----------------------------------------------------------
@@ -295,17 +343,74 @@ def run_prep(config: "ConfigParser", force: bool = False) -> List[Dict[str, Any]
     from mdt.dag import DAGBuilder
     from mdt.dask_engine import DaskEngine
 
+    # FR-027: access-readiness report before any retrieval. Enabled
+    # non-optional gated families fail the run here; ``optional: true``
+    # families are excluded with a reported reason and the run continues.
+    readiness = readiness_report(config)
+    write_readiness(config, readiness)
+    gated_results: List[Dict[str, Any]] = []
+    excluded: set[str] = set()
+    blockers: List[str] = []
+    for entry in readiness:
+        line = f"READINESS {entry['dataset']}: {entry['state']} ({entry['reason']})"
+        if entry.get("hint"):
+            line += f" — {entry['hint']}"
+        logger.info(line)
+        print(line)
+        if entry["state"] != "gated":
+            continue
+        name = entry["dataset"]
+        store_path, _ = store_for_dataset(config, name)
+        if config.data[name].get("optional", False):
+            excluded.add(name)
+            gated_results.append(
+                {
+                    "dataset": name,
+                    "family": entry["family"],
+                    "status": "gated",
+                    "store_path": store_path,
+                    "reason": entry["reason"],
+                    "hint": entry.get("hint"),
+                }
+            )
+        else:
+            blockers.append(f"{name} ({entry['family']}): {entry['reason']}. {entry.get('hint') or ''}".rstrip())
+    if blockers:
+        raise RuntimeError("Access prerequisites unmet (no retrieval attempted):\n  - " + "\n  - ".join(blockers))
+
     prep_config = _copy.deepcopy(config)
+    for name in excluded:
+        del prep_config.config["data"][name]
     # Retrieval is network-bound, so a couple of modest workers suffice. Bound
     # threads and give an explicit memory limit: the default "auto" limit on a
     # large shared login node is tiny relative to the machine and causes
     # premature memory pressure / thrashing during large materializations.
+    #
+    # Both are overridable from the ``prep`` section: a long station record
+    # (six months x ~1,000 stations) materializes well over 8 GiB in a single
+    # save task, which the old fixed limit rejected outright.
+    prep_options = config.config.get("prep") if isinstance(getattr(config, "config", None), dict) else {}
+    if not isinstance(prep_options, dict):
+        prep_options = {}
+    memory_limit = prep_options.get("memory_limit", "8GB")
+    workers = int(prep_options.get("workers", 2))
+    threads_per_worker = int(prep_options.get("threads_per_worker", 2))
     prep_config.config["execution"] = {
         "orchestrator": "dask",
         "default_cluster": "compute",
         "clusters": {
-            "compute": {"mode": "local", "workers": 2, "threads_per_worker": 2, "memory_limit": "8GB"},
-            "service": {"mode": "local", "workers": 1, "threads_per_worker": 2, "memory_limit": "8GB"},
+            "compute": {
+                "mode": "local",
+                "workers": workers,
+                "threads_per_worker": threads_per_worker,
+                "memory_limit": memory_limit,
+            },
+            "service": {
+                "mode": "local",
+                "workers": 1,
+                "threads_per_worker": threads_per_worker,
+                "memory_limit": memory_limit,
+            },
         },
     }
     dag = DAGBuilder(prep_config).build_prep_dag()
@@ -313,6 +418,14 @@ def run_prep(config: "ConfigParser", force: bool = False) -> List[Dict[str, Any]
     pending: Dict[str, str] = {}  # load node id -> dataset name
 
     for name in config.data:
+        # FR-024 substitute aliases have no load of their own; the target
+        # dataset's store serves them. Report as an alias, skip retrieval.
+        details = config.data[name]
+        substitute = details.get("substitute") or (details.get("options") or {}).get("substitute")
+        if substitute and not (details.get("kwargs") or {}).get("files") and not (details.get("options") or {}).get("files"):
+            target_store, _ = store_for_dataset(config, str(substitute))
+            results.append({"dataset": name, "status": "cached", "store_path": target_store, "reason": f"substitute alias of '{substitute}'"})
+            continue
         store_path, backend = store_for_dataset(config, name)
         fingerprint = dataset_fingerprint(config, name)
         requested = requested_dates_for(dict(config.data[name].get("kwargs") or {}))
@@ -366,6 +479,14 @@ def run_prep(config: "ConfigParser", force: bool = False) -> List[Dict[str, Any]
             logger.error("Prep failed for dataset '%s': %s", name, exc)
             results.append({"dataset": name, "status": "failed", "store_path": store_path, "error": str(exc)})
 
+    # Attach family labels for the per-family summary (contracts/reports.md §2).
+    from mdt.families import family_for_dataset
+
+    for result in results:
+        spec = family_for_dataset(config.data[result["dataset"]])
+        if spec is not None:
+            result["family"] = spec.name
+    results.extend(gated_results)
     results.sort(key=lambda r: r["dataset"])
     return results
 

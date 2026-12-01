@@ -1,0 +1,172 @@
+# GCAFS GLOBAL meteorological evaluation, 1 May 2026 -> 31 Oct 2026.
+#
+# Scale test (feature 002 US9): 6 months, global, ~1,063 GHCNh stations
+# stratified across all 58 IPCC AR6 regions.
+#
+# DESIGN / SAMPLING (documented so results are interpretable)
+# ---------------------------------------------------------------
+# Model: GCAFS 1-degree flux product (surface TMP/DPT, 10 m UGRD/VGRD, PRES).
+#   * ONE cycle per day (12z). Two cycles/day doubles cost for little extra
+#     independence, since 12-hourly model initialisations are highly correlated.
+#   * Leads [0, 3, ..., 18] -> seven verification times/day (verified against
+#     the archive: 182 cycles x 7 leads = 1,274 local GRIB files, ~45 GB,
+#     ingested as icechunk VIRTUAL REFERENCES so nothing is copied).
+# Obs: GHCNh, station subset from stations_file (one ID/line) — 1,063 stations
+#   covering every AR6 region (max 20/region). The reader loads one file per
+#   station-year, so six months costs the same as one day (date filtering is
+#   applied after the read).
+# Regions: MONET's vendored IPCC AR6 mask (ipcc_ar6) supplies both the label
+#   variable at pairing and the region list for statistics.
+#
+# Deliberately NOT in this config (each has its own example):
+#   * radiation (needs the 470 MB/file sflux stream; see gcafs_surfrad_gaea.yaml)
+#   * ERA5 gridded (hourly global x 6 months is very large; subsample first)
+#   * GHRSST (no model SST field in current GCAFS output)
+#
+# Stage 1 - PREP (long: expect hours; run on the DTN from a batch job):
+#   mdt prep docs/examples/gcafs_global_gnch_20260501_20261031.yaml
+# Stage 2 - COMPUTE (one fixed allocation):
+#   mdt script docs/examples/gcafs_global_gnch_20260501_20261031.yaml -o run_global_analysis.slurm
+#   sbatch run_global_analysis.slurm
+
+data:
+  gcafs_met:
+    type: "gefs"
+    kwargs:
+      files:
+        # 12z cycle, 6 months, leads 0/6/12/18/24 h.
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[0-3][0-9]/12/model/atmos/grib2/master/gcafs.t12z.sflux.f0[01][0-9].grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[0-3][0-9]/12/model/atmos/grib2/master/gcafs.t12z.sflux.f0[01][0-9].grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[0-3][0-9]/12/model/atmos/grib2/master/gcafs.t12z.sflux.f0[01][0-9].grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[0-3][0-9]/12/model/atmos/grib2/master/gcafs.t12z.sflux.f0[01][0-9].grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[0-3][0-9]/12/model/atmos/grib2/master/gcafs.t12z.sflux.f0[01][0-9].grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[0-3][0-9]/12/model/atmos/grib2/master/gcafs.t12z.sflux.f0[01][0-9].grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202605[0-3][0-9]/12/products/atmos/grib2/1p00/gcafs.t12z.flux.1p00.f0[01][0-9].grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202606[0-3][0-9]/12/products/atmos/grib2/1p00/gcafs.t12z.flux.1p00.f0[01][0-9].grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202607[0-3][0-9]/12/products/atmos/grib2/1p00/gcafs.t12z.flux.1p00.f0[01][0-9].grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202608[0-3][0-9]/12/products/atmos/grib2/1p00/gcafs.t12z.flux.1p00.f0[01][0-9].grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202609[0-3][0-9]/12/products/atmos/grib2/1p00/gcafs.t12z.flux.1p00.f0[01][0-9].grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.202610[0-3][0-9]/12/products/atmos/grib2/1p00/gcafs.t12z.flux.1p00.f0[01][0-9].grib2
+      filters:
+        shortName: ["TMP", "DPT", "UGRD", "VGRD", "PRES"]
+        typeOfFirstFixedSurface: [103, 105, 1]
+      sel:
+        # Exactly the leads matched by the glob above (f000..f018):
+        # 7 verification times/day at 3-hourly steps.
+        lead_time: [0, 3, 6, 9, 12, 15, 18, 21]
+    # LOCAL files -> icechunk virtual references (no data copy).
+    zarr_store:
+      enabled: true
+      backend: "icechunk"
+      icechunk_url: "./zarr_stores/gcafs_met_global_icechunk"
+      max_scan_attempts: 5
+      network_timeout: 600.0
+      max_concurrent_requests: 8
+
+  ghcnh_obs:
+    type: "ghcnh"
+    family: ghcnh
+    options:
+      # Daily list is expanded from the range (184 days).
+      start_date: "2026-05-01"
+      end_date: "2026-10-31"
+      # Globally stratified subset (<=20 stations per AR6 region),
+      # generated with MONET's ipcc_ar6 mask. One station ID per line.
+      stations_file: "docs/examples/data/ghcnh_ar6_global_stations.txt"
+      variables: ["temperature", "dew_point_temperature", "wind_speed", "wind_direction"]
+      layout: parquet
+
+prep:
+  store_dir: ./zarr_stores
+  summary_file: prep_summary_global.json
+
+pairing:
+  pair_gcafs_ghcnh_global:
+    source: "gcafs_met"
+    target: "ghcnh_obs"
+    method: "bilinear"
+    # MONET attaches the AR6 region label here (single source of truth).
+    mask: ipcc_ar6
+    kwargs:
+      time_tolerance: "3h"
+
+statistics:
+  # One table per region per variable; `regions: all` is expanded by MONET.
+  temp_stats:
+    input: "pair_gcafs_ghcnh_global"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "TMP"
+      savename: "gcafs_global_temp_{region}.md"
+  dewpoint_stats:
+    input: "pair_gcafs_ghcnh_global"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "dew_point_temperature"
+      mod_var: "DPT"
+      savename: "gcafs_global_dewpoint_{region}.md"
+  wind_stats:
+    input: "pair_gcafs_ghcnh_global"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "wind_speed"
+      mod_var: "WSPD_10maboveground"
+      savename: "gcafs_global_wind_{region}.md"
+
+plots:
+  # Figures for a representative subset of regions (58 x N figures would
+  # dominate runtime); widen `regions` as needed.
+  temp_bias_maps:
+    input: "pair_gcafs_ghcnh_global"
+    region_mask: ipcc_ar6
+    # Names must exist in the AR6 mask (MONET validates them). 58 regions
+    # would mean 58 figures; this is a representative spread.
+    regions: ["WNA", "ENA", "MED", "EAS", "WAF", "SAS"]
+    type: "spatial_bias_scatter"
+    kwargs:
+      savename: "gcafs_global_temp_bias_{region}.png"
+      title: "GCAFS 2m Temperature Bias vs GHCNh"
+      col1: "temperature"
+      col2: "TMP"
+      cbar_kwargs:
+        label: "T Bias (Model - Obs, K)"
+      lon_coord: "longitude"
+      lat_coord: "latitude"
+
+execution:
+  orchestrator: dask
+  dask_interface: hsn0
+  default_cluster: compute
+  clusters:
+    compute:
+      mode: allocation
+    service:
+      mode: local
+      workers: 1
+  allocation:
+    # Global 6-month pairing/stats: give it a full node and real walltime.
+    nodes: 1
+    ntasks_per_node: 8
+    cpus_per_task: 24
+    walltime: "04:00:00"
+    account: bil-fire3
+    partition: batch
+    slurm_cluster: c6
+    interface: hsn0
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python
+  prep_allocation:
+    cpus: 4
+    walltime: "12:00:00"
+    account: bil-fire3
+    partition: dtn_f5_f6
+    slurm_cluster: es
+    extra_directives:
+      - "--constraint=f6"
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python

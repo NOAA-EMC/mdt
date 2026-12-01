@@ -12,6 +12,34 @@ logger = logging.getLogger(__name__)
 VALID_ZARR_BACKENDS = {"kerchunk_json", "kerchunk_parquet", "icechunk", "zarr"}
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that rejects duplicate mapping keys (FR-016).
+
+    ``yaml.safe_load`` silently keeps the last duplicate key; the user's
+    draft configs exhibited duplicated dataset blocks, so duplicates must
+    fail loudly with the key and line number.
+    """
+
+
+def _unique_mapping(loader: "_UniqueKeyLoader", node: yaml.MappingNode, deep: bool = False) -> dict:
+    """Construct a mapping, raising on any repeated key."""
+    mapping: dict = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"duplicate key '{key}' at line {key_node.start_mark.line + 1}",
+                key_node.start_mark,
+            )
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _unique_mapping)
+
+
 class ConfigParser:
     """
     Parses and validates MDT YAML configuration files.
@@ -33,7 +61,7 @@ class ConfigParser:
 
         with self.config_path.open() as f:
             try:
-                config = yaml.safe_load(f)
+                config = yaml.load(f, Loader=_UniqueKeyLoader)  # noqa: S506 - SafeLoader subclass (duplicate-key rejection)
                 if config is None:
                     return {}
                 if not isinstance(config, dict):
@@ -130,9 +158,20 @@ class ConfigParser:
             for key in ("store_dir", "summary_file"):
                 if key in prep_cfg and (not isinstance(prep_cfg[key], str) or not prep_cfg[key]):
                     raise ValueError(f"Configuration validation failed: prep.{key} must be a non-empty path string, got {prep_cfg[key]!r}.")
-            unknown = set(prep_cfg) - {"store_dir", "summary_file"}
+            for key in ("memory_limit",):
+                if key in prep_cfg and (not isinstance(prep_cfg[key], str) or not prep_cfg[key]):
+                    raise ValueError(
+                        f"Configuration validation failed: prep.{key} must be a Dask memory string such as '24GB', got {prep_cfg[key]!r}."
+                    )
+            for key in ("workers", "threads_per_worker"):
+                if key in prep_cfg and (not isinstance(prep_cfg[key], int) or prep_cfg[key] < 1):
+                    raise ValueError(f"Configuration validation failed: prep.{key} must be a positive integer, got {prep_cfg[key]!r}.")
+            unknown = set(prep_cfg) - {"store_dir", "summary_file", "memory_limit", "workers", "threads_per_worker"}
             if unknown:
-                raise ValueError(f"Configuration validation failed: unknown prep keys {sorted(unknown)}; supported: ['store_dir', 'summary_file'].")
+                raise ValueError(
+                    f"Configuration validation failed: unknown prep keys {sorted(unknown)}; "
+                    "supported: ['store_dir', 'summary_file', 'memory_limit', 'workers', 'threads_per_worker']."
+                )
 
         # Ensure 'data' is a dictionary if it exists
         if "data" in self.config:
@@ -179,6 +218,9 @@ class ConfigParser:
                                 f"Configuration validation failed: Data source '{name}': "
                                 "'icechunk_repo' is required for 'icechunk' backend (preferred key: 'icechunk_url')."
                             )
+
+            self._validate_families()
+            self._validate_store_uniqueness()
 
         if "pairing" in self.config:
             if not isinstance(self.config["pairing"], dict):
@@ -271,6 +313,81 @@ class ConfigParser:
                     )
 
         self._validate_region_masking()
+
+    def _validate_families(self) -> None:
+        """Registry-driven per-family validation (feature 002, contracts/config.md §2).
+
+        Datasets without a ``family`` key keep legacy behavior. Declared
+        families must resolve, supply required options, and honor selection
+        requirements. ``options`` must be a mapping.
+        """
+        from mdt.families import family_for_dataset
+
+        for name, details in self.config["data"].items():
+            if "options" in details and details["options"] is not None and not isinstance(details["options"], dict):
+                raise ValueError(f"Configuration validation failed: data.{name}.options must be a mapping.")
+            if "family" not in details:
+                continue
+            spec = family_for_dataset(details)
+            if spec is None:  # 'family' present always resolves or raises above
+                continue
+            options = dict(details.get("options") or {})
+            options.update(details.get("kwargs") or {})
+            hint = spec.provisioning_hint or ""
+            # FR-024: ceres_local accepts files OR a labeled substitute.
+            if spec.name == "ceres_local":
+                self._validate_ceres_local(name, details, options)
+                continue
+            for key in spec.required_options:
+                if not options.get(key) and not details.get(key):
+                    raise ValueError(f"Configuration validation failed: data.{name}: family '{spec.name}' requires '{key}'. {hint}".rstrip())
+            if spec.require_selection and not any(options.get(key) or details.get(key) for key in spec.selection_keys):
+                raise ValueError(
+                    f"Configuration validation failed: data.{name}: family '{spec.name}' requires at least one selection "
+                    f"key {list(spec.selection_keys)}. {hint}".rstrip()
+                )
+
+    def _validate_ceres_local(self, name: str, details: dict, options: dict) -> None:
+        """CERES reader-gap gates (feature 002 FR-024, contracts/config.md §2)."""
+        from mdt.families import CERES_GAP_MESSAGE
+
+        has_files = bool(options.get("files") or details.get("files"))
+        substitute = details.get("substitute") or options.get("substitute")
+        if not has_files and not substitute:
+            raise ValueError(f"Configuration validation failed: data.{name}: {CERES_GAP_MESSAGE}")
+        if substitute:
+            ref = self.config["data"].get(str(substitute))
+            if ref is None:
+                raise ValueError(f"Configuration validation failed: data.{name}.substitute references unknown dataset '{substitute}'.")
+            product = str((ref.get("options") or {}).get("product") or (ref.get("kwargs") or {}).get("product") or "")
+            if ref.get("type") != "merra2" or not any(tag in product for tag in ("rad", "flx")):
+                raise ValueError(
+                    f"Configuration validation failed: data.{name}.substitute '{substitute}' must be a merra2 dataset "
+                    "with a radiation/flux product (e.g. tavg1_2d_rad_Nx, tavg1_2d_flx_Nx)."
+                )
+
+    def _validate_store_uniqueness(self) -> None:
+        """No two datasets may write to the same store (FR-016).
+
+        Checks explicit zarr_store URLs/paths and derived prep-store paths
+        (derived paths embed the dataset name, so only explicit stores can
+        collide).
+        """
+        seen: dict[str, str] = {}
+        for name, details in self.config["data"].items():
+            zarr_store = details.get("zarr_store") or {}
+            if not zarr_store.get("enabled"):
+                continue
+            url = zarr_store.get("icechunk_url") or zarr_store.get("icechunk_repo") or zarr_store.get("store_path")
+            if not url:
+                continue
+            key = str(url).rstrip("/")
+            if key in seen:
+                raise ValueError(
+                    f"Configuration validation failed: datasets '{seen[key]}' and '{name}' write to the same store '{url}'; "
+                    "each dataset must have its own store."
+                )
+            seen[key] = name
 
     @staticmethod
     def _validate_allocation(allocation_cfg: Any) -> None:

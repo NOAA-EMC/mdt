@@ -339,3 +339,98 @@ def test_prep_cli_exit_1_on_failure(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         main()
     assert exc.value.code == 1
+
+
+# --- Feature 002: access-readiness report (FR-027) ---
+
+GATED_FAMILY_SOURCES = """\
+data:
+  obs:
+    type: aeronet
+    cluster: compute
+    kwargs: {files: dummy_obs}
+  gated_obs:
+    type: iagos
+    family: iagos_probe
+    cluster: compute
+    kwargs: {dates: ["2026-05-01"]}
+execution:
+  orchestrator: dask
+  clusters:
+    compute: {mode: local, workers: 1}
+    service: {mode: local, workers: 1}
+"""
+
+
+def _register_probe_family(monkeypatch, state="gated"):
+    """Register a synthetic family whose probe returns a fixed state."""
+    from mdt import families
+
+    spec = families.FamilySpec(
+        name="iagos_probe",
+        reader="iagos",
+        access="local_files",
+        pairing_kind="trajectory",
+        readiness_probe=lambda opts: families.Readiness("iagos_probe", state, "files required", "provide files"),
+    )
+    registry = dict(families._REGISTRY)
+    registry["iagos_probe"] = spec
+    monkeypatch.setattr(families, "_REGISTRY", registry)
+    return spec
+
+
+def test_readiness_report_states(tmp_path, monkeypatch):
+    """Readiness report marks legacy datasets ready and probes families."""
+    from mdt.prep import readiness_report
+
+    _register_probe_family(monkeypatch)
+    config = _write_config(tmp_path, GATED_FAMILY_SOURCES)
+    entries = {e["dataset"]: e for e in readiness_report(config)}
+    assert entries["obs"]["state"] == "ready"
+    assert entries["gated_obs"]["state"] == "gated"
+    assert entries["gated_obs"]["hint"] == "provide files"
+
+
+def test_prep_fails_fast_on_nonoptional_gated(tmp_path, monkeypatch):
+    """Enabled non-optional gated family fails before any retrieval."""
+    from mdt.prep import run_prep
+
+    _register_probe_family(monkeypatch)
+    config = _write_config(tmp_path, GATED_FAMILY_SOURCES)
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    _patch_load(monkeypatch, lambda *a, **k: calls.append(a) or _fake_dataset())
+    with pytest.raises(RuntimeError, match="Access prerequisites unmet"):
+        run_prep(config)
+    assert not calls  # no retrieval attempted
+    assert (tmp_path / "zarr_stores" / "readiness.json").exists()
+
+
+def test_prep_optional_gated_excluded(tmp_path, monkeypatch):
+    """optional: true gated families are excluded with a reported reason."""
+    from mdt.prep import run_prep
+
+    _register_probe_family(monkeypatch)
+    body = GATED_FAMILY_SOURCES.replace("    family: iagos_probe\n", "    family: iagos_probe\n    optional: true\n")
+    config = _write_config(tmp_path, body)
+    monkeypatch.chdir(tmp_path)
+    _patch_load(monkeypatch, lambda *a, **k: _fake_dataset())
+    results = run_prep(config)
+    by_name = {r["dataset"]: r for r in results}
+    assert by_name["gated_obs"]["status"] == "gated"
+    assert by_name["gated_obs"]["reason"] == "files required"
+    assert by_name["obs"]["status"] == "retrieved"
+
+
+def test_readiness_json_written(tmp_path, monkeypatch):
+    """readiness.json carries generated_at and per-family entries."""
+    from mdt.prep import run_prep
+
+    _register_probe_family(monkeypatch, state="ready")
+    config = _write_config(tmp_path, GATED_FAMILY_SOURCES + "prep:\n  store_dir: ./stores\n")
+    monkeypatch.chdir(tmp_path)
+    _patch_load(monkeypatch, lambda *a, **k: _fake_dataset())
+    run_prep(config)
+    payload = json.loads((tmp_path / "stores" / "readiness.json").read_text())
+    assert "generated_at" in payload
+    assert {e["dataset"] for e in payload["families"]} == {"obs", "gated_obs"}

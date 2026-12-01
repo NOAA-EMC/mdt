@@ -191,9 +191,13 @@ statistics:
 
 Generate visualizations.
 
-*   **`input`**: The name of a pairing, statistics, or data task.
-*   **`type`**: The type of plot (e.g., `spatial`, `scatter`, `timeseries`).
+*   **`input`**: The name of a pairing, statistics, or data task. Pass a **list**
+    to feed one figure from several statistics tasks (used by `scorecard`).
+*   **`type`**: The type of plot (e.g. `spatial`, `scatter`, `timeseries`, or one
+    of the verification figures below).
 *   **`kwargs`**: Arguments passed to the plotting function.
+*   **`regions` / `region_mask`**: Optional. Names are resolved by MONET; a
+    `{region}` placeholder in `savename` produces one figure per region.
 
 ```yaml
 plots:
@@ -202,6 +206,50 @@ plots:
     type: "spatial"
     kwargs:
       savename: "cmaq_map.png"
+```
+
+### Aggregate verification figures
+
+These five types are built by `mdt.tasks.verification_plots`: MDT assembles the
+long-format table and MONET's `monet_plots` classes render it.
+
+| `type` | Input | Purpose |
+| --- | --- | --- |
+| `scorecard` | statistics task(s) | Region × variable grid of one metric. Colours are scaled per column so kelvin, pascal and m/s can share a figure; cells are annotated with the real value. `value` picks the metric, `x`/`y` the axes, `labels` names each series, `normalize: none` to disable column scaling. |
+| `ridgeline` | paired data | Joyplot of the model−observation error distribution per region. `value` is `error`, `obs` or `mod`; `group_dim` defaults to `region`. |
+| `radar` | paired data | Normalized skill polygon per region (`monet_plots.verification_metrics.compute_radar_metrics`). `metrics` selects the spokes; `max_points` subsamples large grids. |
+| `performance` | paired data | Roebber performance diagram of POD vs success ratio for thresholded events. `thresholds` is the event definition (required) and each threshold becomes one point. |
+| `statsmap` | statistics task with `dim` | Map of a *field* statistic, e.g. per-grid-cell RMSE from `kwargs: dim: [time]`. `value` picks the metric. |
+
+Two notes that matter in practice:
+
+*   `scorecard` and `statsmap` consume **statistics results**, so their cells are
+    the numbers the run already reported — no second reduction pass.
+*   `scorecard` across several variables must scale colours per column: a
+    pressure RMSE of 20,000 Pa would otherwise flatten a 3 K temperature RMSE to
+    a single shade.
+
+```yaml
+plots:
+  scorecard_rmse:
+    input: [temp_stats, wind_stats]
+    type: "scorecard"
+    kwargs:
+      value: "rmse"
+      x: "variable"
+      y: "region"
+      lower_is_better: true
+      labels: {temp_stats: "T2m (K)", wind_stats: "WSPD (m/s)"}
+      savename: "scorecard_rmse.png"
+  ridge_temp_error:
+    input: "pair_obs_model"
+    type: "ridgeline"
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "TMP"
+      value: "error"
+      x_range: [-8.0, 8.0]
+      savename: "ridge_temp_error.png"
 ```
 
 ---

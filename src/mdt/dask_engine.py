@@ -97,12 +97,16 @@ def _task_call(node_data: Dict[str, Any], predecessors: list, outputs: Dict[str,
         source_output: Any = {name: outputs[nid] for name, nid in source_node_ids.items() if nid is not None}
         if len(source_output) == 1:
             source_output = next(iter(source_output.values()))
+        pair_kwargs = {**node_data["kwargs"], "model_dim": node_data.get("model_dim", "model")}
+        if node_data.get("reference_role"):
+            pair_kwargs["reference_role"] = node_data["reference_role"]
+            pair_kwargs["reference_source"] = node_data.get("reference_source")
         return pair_data, {
             "name": node_data["name"],
             "method": node_data["method"],
             "source_data": source_output,
             "target_data": outputs.get(target_node_id),
-            "kwargs": {**node_data["kwargs"], "model_dim": node_data.get("model_dim", "model")},
+            "kwargs": pair_kwargs,
             "mask": node_data.get("mask"),
         }
 
@@ -125,11 +129,20 @@ def _task_call(node_data: Dict[str, Any], predecessors: list, outputs: Dict[str,
         }
 
     if task_type == "generate_plot":
+        input_names = node_data.get("input_names")
+        named_inputs = None
+        if isinstance(input_names, list) and len(input_names) > 1:
+            # Multi-input figures key their predecessors by config reference so
+            # a scorecard can label each statistics series correctly.
+            named_inputs = {
+                str(reference): outputs[parent] for reference, parent in zip(input_names, predecessors, strict=False) if parent in outputs
+            }
         return generate_plot, {
             "name": node_data["name"],
             "plot_type": node_data["plot_type"],
             "input_data": input_future,
             "kwargs": node_data["kwargs"],
+            "named_inputs": named_inputs,
         }
 
     if task_type == "calculate_reduction":
