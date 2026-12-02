@@ -588,7 +588,7 @@ def load_data(
                             store=s3_conf,
                         )
                         config.set_virtual_chunk_container(container)
-                    authorize = {prefix: None for prefix in prefixes}
+                    authorize: dict[str, Any] = {prefix: None for prefix in prefixes}
                     repo = icechunk.Repository.open(
                         storage,
                         config=config,
