@@ -327,8 +327,6 @@ def _materialize_once(data: Union[xr.Dataset, xr.DataArray], name: str) -> Union
 
     Guarded so NumPy-backed data passes straight through.
     """
-    if not isinstance(data, (xr.Dataset, xr.DataArray)):
-        return data
     try:
         is_lazy = any(getattr(var.data, "chunks", None) is not None for var in data.variables.values())
     except Exception:

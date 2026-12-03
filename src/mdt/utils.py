@@ -1,12 +1,14 @@
 from numbers import Number
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, List, Optional, Tuple, TypeVar, Union
 
 import numpy as np
 import pandas as pd
 import xarray as xr
 
+_HistoryObject = TypeVar("_HistoryObject")
 
-def update_history(obj: Any, message: str) -> Any:
+
+def update_history(obj: _HistoryObject, message: str) -> _HistoryObject:
     """
     Update the provenance history for Xarray or Pandas objects.
 

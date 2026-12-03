@@ -82,7 +82,7 @@ def _load_generic_gridded(name: str, kwargs: Dict[str, Any]) -> xr.Dataset:
     elif not ds.data_vars:
         missing.append("any data variables")
     if missing:
-        available = sorted(ds.data_vars)[:12]
+        available = sorted(ds.data_vars, key=str)[:12]
         ds.close()
         raise ValueError(f"Dataset '{name}': generic gridded file(s) missing {', '.join(missing)}. Available variables: {available}")
     logger.info("Generic gridded load '%s': %d file(s), vars=%s", name, len(expanded), list(ds.data_vars)[:8])
@@ -952,11 +952,10 @@ def load_data(
                     saved_containers = icechunk.Repository.open(storage).config.virtual_chunk_containers or {}
                     for container in saved_containers.values():
                         config.set_virtual_chunk_container(container)
-                    authorize = {prefix: None for prefix in set(prefixes) | set(saved_containers)}
                     repo = icechunk.Repository.open(
                         storage,
                         config=config,
-                        authorize_virtual_chunk_access=authorize,
+                        authorize_virtual_chunk_access=dict.fromkeys(set(prefixes) | set(saved_containers)),
                     )
                     session = repo.readonly_session(branch="main")
                     ds_check = xr.open_zarr(session.store, consolidated=False)
@@ -1097,11 +1096,10 @@ def load_data(
                     for container in saved_containers.values():
                         config.set_virtual_chunk_container(container)
 
-                    authorize = {prefix: None for prefix in set(prefixes) | set(saved_containers)}
                     repo = icechunk.Repository.open(
                         storage,
                         config=config,
-                        authorize_virtual_chunk_access=authorize,
+                        authorize_virtual_chunk_access=dict.fromkeys(set(prefixes) | set(saved_containers)),
                     )
                     session = repo.readonly_session(branch="main")
                     ds = xr.open_zarr(session.store, consolidated=False, **zarr_kwargs)
@@ -1174,14 +1172,12 @@ def load_data(
         try:
             # Call monetio.load with all VirtualiZarr parameters
             load_kwargs = _normalize_virtualizarr_kwargs(kwargs)
-            ds = monetio.load(dataset_type, **load_kwargs)
-            ds = _prefer_xarray_result(ds)
+            loaded = _prefer_xarray_result(monetio.load(dataset_type, **load_kwargs))
             logger.info("Successfully loaded '%s' via VirtualiZarr pathway.", name)
 
             # Add MDT provenance tracking
             msg = f"Loaded dataset '{name}' via VirtualiZarr (backend={backend})."
-            ds = update_history(ds, msg)
-            return _apply_subsets(ds)
+            return _apply_subsets(update_history(loaded, msg))
 
         except TypeError as e:
             # OptionUnsupportedError subclasses TypeError but reports "does not
@@ -1197,18 +1193,16 @@ def load_data(
             )
             fallback_kwargs = _strip_virtualizarr_kwargs(kwargs)
             logger.info("Retrying standard monetio.load with kwargs: %s", fallback_kwargs)
-            ds = monetio.load(dataset_type, **fallback_kwargs)
-            ds = _prefer_xarray_result(ds)
+            loaded = _prefer_xarray_result(monetio.load(dataset_type, **fallback_kwargs))
             msg = f"Loaded dataset '{name}' (VirtualiZarr fallback used)."
-            ds = update_history(ds, msg)
-            return _finalize(ds)
+            return _finalize(update_history(loaded, msg))
 
     # 3. Standard Loading Pathway
     try:
         load_kwargs = dict(kwargs)
         while True:
             try:
-                ds = monetio.load(dataset_type, **load_kwargs)
+                raw = monetio.load(dataset_type, **load_kwargs)
                 break
             except Exception as e:
                 # Reader-namespace options (as_xarray for tabular readers; URL
@@ -1227,14 +1221,14 @@ def load_data(
                 )
                 load_kwargs = {k: v for k, v in load_kwargs.items() if k != option}
 
-        ds = _prefer_xarray_result(ds)
+        loaded = _prefer_xarray_result(raw)
 
         # Provenance Tracking
         msg = f"Loaded dataset '{name}' using type '{dataset_type}' with params {load_kwargs}."
-        ds = update_history(ds, msg)
+        loaded = update_history(loaded, msg)
 
         logger.info("Successfully loaded dataset '%s'", name)
-        return _finalize(ds)
+        return _finalize(loaded)
 
     except Exception as e:
         logger.error("Failed to load dataset '%s': %s", name, e)
@@ -1308,7 +1302,7 @@ def _sanitize_object_variables(data: xr.Dataset | xr.DataArray) -> xr.Dataset | 
             if var_name == getattr(data, "name", None) and isinstance(data, xr.DataArray):
                 raise ValueError(f"Cannot serialize DataArray '{var_name}': all values are None.")
             logger.warning("Dropping None-valued metadata variable '%s' before serialization.", var_name)
-            data = data.drop_vars(var_name)
+            data = data.drop_vars([var_name])
             continue
 
         if all(isinstance(v, str) for v in non_none):
