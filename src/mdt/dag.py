@@ -3,6 +3,8 @@ from typing import TYPE_CHECKING, Any
 
 import networkx as nx
 
+from mdt.forecast_graph import expand_forecast_leads
+
 if TYPE_CHECKING:
     from mdt.config import ConfigParser
 
@@ -54,6 +56,7 @@ class DAGBuilder:
         if not nx.is_directed_acyclic_graph(self.graph):
             raise ValueError("The generated task graph contains cycles and is not a valid DAG.")
 
+        self.graph = expand_forecast_leads(self.graph)
         logger.info(f"Built task graph with {self.graph.number_of_nodes()} nodes and {self.graph.number_of_edges()} edges.")
         return self.graph
 
@@ -71,13 +74,37 @@ class DAGBuilder:
 
         for name, details in data_cfg.items():
             node_id = f"load_{name}"
+
+            # FR-024 substitute: this dataset aliases another dataset's load
+            # (e.g. ceres_local -> merra2 radiation). No separate load node is
+            # created (one load per physical dataset); pairing references to
+            # this name resolve to the target's load node in _find_node, and
+            # outputs record reference_role='substitute'.
+            substitute = details.get("substitute") or (details.get("options") or {}).get("substitute")
+            if substitute and not (details.get("kwargs") or {}).get("files") and not (details.get("options") or {}).get("files"):
+                self._substitute_aliases = getattr(self, "_substitute_aliases", {})
+                self._substitute_aliases[name] = str(substitute)
+                logger.info("Dataset '%s' aliases substitute load '%s' (reference_role=substitute).", name, substitute)
+                continue
+
             # Type specifies the reader to use from monetio.readers
             dataset_type = details.get("type")
             if not dataset_type:
                 self._record_error(f"data.{name}.type", "required non-empty reader type is missing")
                 continue
 
-            kwargs: dict[str, Any] = dict(details.get("kwargs") or {})
+            # Family registry (feature 002): declared families contribute
+            # reader defaults and option translation; explicit kwargs win.
+            from mdt.families import family_for_dataset, translate_options
+
+            spec = family_for_dataset(details)
+            if spec is not None:
+                kwargs: dict[str, Any] = translate_options(spec, details)
+                # load_data pops this before calling the reader and applies
+                # the family's unit/alias/derivation conventions post-load.
+                kwargs["family"] = spec.name
+            else:
+                kwargs = dict(details.get("kwargs") or {})
             if "use_kerchunk" in details:
                 kwargs["use_kerchunk"] = details.get("use_kerchunk")
             if "kerchunk_file" in details:
@@ -113,15 +140,160 @@ class DAGBuilder:
                 kwargs["existing_zarr"] = True
 
             target_cluster = details.get("cluster", default_cluster)
-            logger.debug(f"Adding data node: {node_id} (type={dataset_type}, cluster={target_cluster})")
+            # Retrieval (remote downloads / GRIB scans) stays on the service
+            # cluster (e.g. HPC DTNs); loads served from an existing local
+            # cache go to the default compute cluster so downstream tasks run
+            # where the data is read. Explicit per-task `cluster` wins.
+            retrieval = not (
+                kwargs.get("existing_zarr", False)
+                or details.get("existing", False)
+                or details.get("bypass_load", False)
+                or kwargs.get("files")
+                or kwargs.get("forecast_manifest")
+                or self._cache_covers_request(kwargs)
+            )
+            logger.debug(f"Adding data node: {node_id} (type={dataset_type}, cluster={target_cluster}, retrieval={retrieval})")
             self.graph.add_node(
                 node_id,
                 task_type="load_data",
                 name=name,
                 dataset_type=dataset_type,
                 cluster=target_cluster,
+                cluster_explicit="cluster" in details,
+                retrieval=retrieval,
                 kwargs=kwargs,
             )
+
+    def _cache_covers_request(self, kwargs: dict[str, Any]) -> bool:
+        """Whether an existing local cache likely covers the requested dates.
+
+        Mirrors the runtime auto-detection in ``mdt.tasks.data.load_data`` so
+        the DAG can route cached loads to compute nodes instead of the
+        retrieval (service/DTN) cluster. Conservative: any doubt means
+        retrieval. Only the cheap existence/date checks run here; the runtime
+        pre-check still validates before actually bypassing retrieval.
+        """
+        import numpy as np
+        import pandas as pd
+        import xarray as xr
+
+        requested = kwargs.get("dates") or kwargs.get("date")
+        if requested is None and "start_date" in kwargs and "end_date" in kwargs:
+            requested = pd.date_range(kwargs["start_date"], kwargs["end_date"], freq="D").strftime("%Y-%m-%d").tolist()
+        if not requested:
+            return False
+        if isinstance(requested, str):
+            requested = [requested]
+        try:
+            requested_dates = {pd.to_datetime(d).date() for d in requested}
+        except Exception:
+            return False
+
+        icechunk_url = kwargs.get("icechunk_url") or kwargs.get("icechunk_repo") if kwargs.get("use_icechunk") else None
+        try:
+            if icechunk_url and not str(icechunk_url).startswith("s3://"):
+                from pathlib import Path
+
+                if not (Path(icechunk_url) / "repo").exists():
+                    return False
+                import icechunk
+
+                storage = icechunk.local_filesystem_storage(icechunk_url)
+                repo = icechunk.Repository.open(storage)
+                session = repo.readonly_session(branch="main")
+                ds = xr.open_zarr(session.store, consolidated=False)
+            elif not kwargs.get("use_icechunk"):
+                from pathlib import Path
+
+                store_path = kwargs.get("store_path")
+                if not store_path:
+                    return False
+                path = Path(store_path)
+                if not ((path / "zarr.json").exists() or (path / ".zgroup").exists()):
+                    return False
+                ds = xr.open_zarr(store_path)
+            else:
+                return False
+        except Exception as e:
+            logger.debug("Cache pre-check failed during DAG build: %s", e)
+            return False
+
+        try:
+            time_coord = next(
+                (c for c in ("time", "valid_time", "dates", "date", "valid_date", "reference_time") if c in ds.coords or c in ds.dims),
+                next((c for c in ds.coords if "time" in str(c).lower() or "date" in str(c).lower()), None),
+            )
+            if time_coord is None:
+                return False
+            values = ds[time_coord].values
+            if not isinstance(values, (list, tuple, np.ndarray, pd.DatetimeIndex)):
+                values = [values]
+            store_dates = set()
+            for t in values:
+                try:
+                    store_dates.add(pd.to_datetime(t).date())
+                except Exception as e:
+                    logger.debug("Skipping unparseable store time value %r: %s", t, e)
+                    continue
+            return bool(store_dates) and requested_dates <= store_dates
+        except Exception:
+            return False
+        finally:
+            try:
+                ds.close()
+            except Exception as e:
+                logger.debug("Ignored error closing cache pre-check dataset: %s", e)
+
+    def build_prep_dag(self) -> nx.DiGraph:
+        """Build the prep-stage graph: load nodes + derived store-save nodes only.
+
+        Feature 001-prep-fixed-allocation (FR-002, data-model.md PrepDAG).
+        Storage policy:
+        - REMOTE sources (retrieval=True) are downloaded and materialized as
+          real local zarr data (``<prep.store_dir>/{name}_prep.zarr``) so the
+          compute stage never needs the original remote source. Any
+          virtual-reference ingestion options are stripped from the load.
+        - LOCAL sources (files already on shared storage) may keep a
+          configured icechunk store of virtual references (no data copy);
+          without one they are persisted to a derived zarr save.
+        Analysis stages (pairing/combine/statistics/plots/reductions) never
+        appear in this graph.
+        """
+        full = self.build()
+        prep: nx.DiGraph = nx.DiGraph()
+        store_dir = (self.config.config.get("prep") or {}).get("store_dir", "./zarr_stores")
+        for node_id, attrs in full.nodes(data=True):
+            if attrs.get("task_type") != "load_data":
+                continue
+            attrs = dict(attrs)
+            zarr_store = self.config.data[attrs["name"]].get("zarr_store") or {}
+            if attrs.get("retrieval", True):
+                # Remote data: strip virtual-reference ingestion so the load
+                # downloads actual data, then materialize it to local zarr.
+                kwargs = dict(attrs.get("kwargs") or {})
+                for key in ("use_icechunk", "use_virtualizarr", "virtualizarr_backend", "icechunk_url", "icechunk_repo", "store_path"):
+                    kwargs.pop(key, None)
+                kwargs.pop("existing_zarr", None)
+                attrs["kwargs"] = kwargs
+                prep.add_node(node_id, **attrs)
+            else:
+                prep.add_node(node_id, **attrs)
+                if zarr_store.get("enabled"):
+                    continue  # local files: store of virtual references written inside load_data
+            save_id = f"prep_save_{attrs['name']}"
+            prep.add_node(
+                save_id,
+                task_type="save_data",
+                name=attrs["name"],
+                backend="zarr",
+                url=f"{store_dir}/{attrs['name']}_prep.zarr",
+                cluster=attrs.get("cluster"),
+                cluster_explicit=attrs.get("cluster_explicit", False),
+                kwargs={},
+            )
+            prep.add_edge(node_id, save_id)
+        logger.info("Built prep task graph with %d nodes (loads + derived saves only).", prep.number_of_nodes())
+        return prep
 
     def _find_node(self, name: str) -> str | None:
         """
@@ -140,6 +312,10 @@ class DAGBuilder:
         str or None
             The node ID if found, else None.
         """
+        # FR-024: substitute aliases resolve to the target dataset's node.
+        aliases = getattr(self, "_substitute_aliases", {})
+        if name in aliases:
+            return self._find_node(aliases[name])
         # Search in reverse order to prioritize downstream/processed nodes
         prefixes = ["plot", "stats", "combine", "pair", "reduction", "save", "load"]
         for p in prefixes:
@@ -171,8 +347,14 @@ class DAGBuilder:
                 continue
 
             target_node = self._find_node(target)
+            # FR-024: substitute references resolve to the target dataset so
+            # engine predecessor matching (by node name) works; provenance
+            # keeps the configured alias via target_name/reference_source.
+            aliases = getattr(self, "_substitute_aliases", {})
+            resolved_target = aliases.get(str(target), target)
+            resolved_sources = [aliases.get(str(s), s) for s in sources]
             source_nodes = []
-            for index, source in enumerate(sources):
+            for index, source in enumerate(resolved_sources):
                 source_node = self._find_node(source)
                 if source_node:
                     source_nodes.append(source_node)
@@ -192,12 +374,20 @@ class DAGBuilder:
                 "method": details.get("method", "interpolate"),
                 "cluster": target_cluster,
                 "kwargs": dict(details.get("kwargs") or {}),
-                "source_names": list(sources),
-                "target_name": target,
+                "source_names": list(resolved_sources),
+                "target_name": resolved_target,
                 "model_dim": details.get("model_dim", "model"),
             }
+            if "forecast_leads" in details:
+                node_attrs["forecast_leads"] = self.config.forecast_leads[name]
             if mask:
                 node_attrs["mask"] = mask
+            # FR-024: pairing against a substitute reference records the role
+            # so stats/figures/provenance label it (never presented as CERES).
+            aliases = getattr(self, "_substitute_aliases", {})
+            if str(target) in aliases:
+                node_attrs["reference_role"] = "substitute"
+                node_attrs["reference_source"] = aliases[str(target)]
             self.graph.add_node(node_id, **node_attrs)
 
             for source_node in source_nodes:
@@ -277,6 +467,11 @@ class DAGBuilder:
 
             target_cluster = details.get("cluster", default_cluster)
             kwargs = dict(details.get("kwargs") or {})
+            # Feature 002: region options may sit at task level (preferred) or
+            # inside kwargs (legacy). MONET resolves names -> region lists.
+            for key in ("regions", "region_mask"):
+                if key in details and key not in kwargs:
+                    kwargs[key] = details[key]
             regions = kwargs.get("regions") if kwargs else None
 
             logger.debug(f"Adding statistics node: {node_id} (input={target_parent}, cluster={target_cluster})")
@@ -288,7 +483,8 @@ class DAGBuilder:
                 "kwargs": kwargs,
             }
             if regions:
-                node_attrs["regions"] = list(regions)
+                # Keep "all" as a string for MONET to expand; only copy lists.
+                node_attrs["regions"] = list(regions) if isinstance(regions, (list, tuple)) else regions
             self.graph.add_node(node_id, **node_attrs)
 
             logger.debug(f"Adding edge: {target_parent} -> {node_id}")
@@ -310,17 +506,32 @@ class DAGBuilder:
                 self._record_error(f"plots.{name}.input", "required task reference is missing")
                 continue
 
-            target_parent = self._find_node(input_data)
-
-            if not target_parent:
-                self._record_error(f"plots.{name}.input", f"reference '{input_data}' does not resolve to a task")
+            # Multi-input figures (a scorecard over several statistics tasks)
+            # list their references; every reference becomes an edge and the
+            # executor hands the plot a name-keyed mapping.
+            references = list(input_data) if isinstance(input_data, (list, tuple)) else [input_data]
+            target_parents: list[str] = []
+            unresolved = False
+            for reference in references:
+                parent = self._find_node(reference)
+                if not parent:
+                    self._record_error(f"plots.{name}.input", f"reference '{reference}' does not resolve to a task")
+                    unresolved = True
+                    continue
+                target_parents.append(str(parent))
+            if unresolved or not target_parents:
                 continue
 
             target_cluster = details.get("cluster", default_cluster)
             kwargs = dict(details.get("kwargs") or {})
+            # Feature 002: region options may sit at task level (preferred) or
+            # inside kwargs (legacy). MONET resolves names -> region lists.
+            for key in ("regions", "region_mask"):
+                if key in details and key not in kwargs:
+                    kwargs[key] = details[key]
             regions = kwargs.get("regions") if kwargs else None
 
-            logger.debug(f"Adding plotting node: {node_id} (input={target_parent}, cluster={target_cluster})")
+            logger.debug(f"Adding plotting node: {node_id} (input={target_parents}, cluster={target_cluster})")
             node_attrs: dict[str, Any] = {
                 "task_type": "generate_plot",
                 "name": name,
@@ -329,11 +540,15 @@ class DAGBuilder:
                 "kwargs": kwargs,
             }
             if regions:
-                node_attrs["regions"] = list(regions)
+                # Keep "all" as a string for MONET to expand; only copy lists.
+                node_attrs["regions"] = list(regions) if isinstance(regions, (list, tuple)) else regions
+            if len(target_parents) > 1:
+                node_attrs["input_names"] = [str(reference) for reference in references]
             self.graph.add_node(node_id, **node_attrs)
 
-            logger.debug(f"Adding edge: {target_parent} -> {node_id}")
-            self.graph.add_edge(target_parent, node_id)
+            for parent in target_parents:
+                logger.debug(f"Adding edge: {parent} -> {node_id}")
+                self.graph.add_edge(parent, node_id)
 
     def _add_reduction_nodes(self) -> None:
         """Adds nodes for calculating data reductions (e.g. mean along dimensions)."""

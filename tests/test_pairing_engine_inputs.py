@@ -80,7 +80,6 @@ def test_prefect_forwards_mask_to_pairing(prefect_runtime, mocker, tmp_path, mod
     dag = pairing_dag(mask)
     dataset = xr.Dataset({"obs": ("x", [1.0, 2.0]), "mod": ("x", [2.0, 5.0])})
     mocker.patch("mdt.engine.load_data", return_value=dataset)
-    mocker.patch("mdt.tasks.pairing._ensure_esmf_manager")
     mocker.patch("monet.util.combinetool.pair", return_value=dataset)
     query_mask = mocker.patch("monet.util.mask.query_mask", side_effect=lambda data, name: data.assign(land=("x", ["North", "South"])))
     if mask:
@@ -172,7 +171,6 @@ def test_single_model_pairing_consumes_mdt_options(mocker):
     from mdt.tasks.pairing import pair_data
 
     data = xr.Dataset({"mod": ("x", [1.0])})
-    mocker.patch("mdt.tasks.pairing._ensure_esmf_manager")
     backend = mocker.patch("monet.util.combinetool.pair", return_value=data)
     kwargs = {"model_dim": "experiment", "interp_time": True}
     pair_data("single", "nearest", data, data, kwargs)
@@ -294,7 +292,6 @@ def test_multimodel_pairing_combines_results_and_collapses_shared_fields(mocker)
 
     first = xr.Dataset({"obs": ("x", [1.0]), "mod": ("x", [2.0])})
     second = xr.Dataset({"obs": ("x", [1.0]), "mod": ("x", [3.0])})
-    mocker.patch("mdt.tasks.pairing._ensure_esmf_manager")
     mocker.patch("monet.util.combinetool.pair", side_effect=[first, second])
     result = pair_data("eval", "nearest", {"a": first, "b": second}, first, {"model_dim": "experiment"})
     assert result.attrs["mdt_model_dim"] == "experiment"
@@ -311,7 +308,6 @@ def test_multimodel_pairing_skips_fields_without_model_dimension(mocker):
         {"mod": (("experiment", "x"), [[1.0], [2.0]]), "obs": ("x", [3.0])},
         coords={"experiment": ["a", "b"]},
     )
-    mocker.patch("mdt.tasks.pairing._ensure_esmf_manager")
     mocker.patch("monet.util.combinetool.pair", return_value=source)
     mocker.patch("mdt.tasks.pairing.combine_paired_data", return_value=combined)
 
@@ -319,3 +315,87 @@ def test_multimodel_pairing_skips_fields_without_model_dimension(mocker):
 
     assert result.obs.dims == ("x",)
     assert result.mod.dims == ("experiment", "x")
+
+
+# --- Feature 002: observation-time tolerance (FR-006, data-model.md §4) ---
+
+
+def test_time_tolerance_drops_and_counts():
+    """Obs samples whose nearest model time is beyond tolerance are dropped+counted."""
+    import json
+
+    import pandas as pd
+
+    from mdt.tasks.pairing import _apply_time_tolerance
+
+    # Observations at 00:00 (Δ0), 00:40 (Δ40min), 02:20 (Δ40min to 03z).
+    paired = xr.Dataset(
+        {"pm25_ugm3": ("time", [1.0, 2.0, 3.0]), "tot_pm25": ("time", [1.1, 2.2, 3.3])},
+        coords={"time": pd.to_datetime(["2026-05-01T00:00", "2026-05-01T00:40", "2026-05-01T02:20"])},
+    )
+    model_times = pd.to_datetime(["2026-05-01T00:00", "2026-05-01T03:00"])
+    out = _apply_time_tolerance(paired, model_times, "30min", "eval")
+    assert out.sizes["time"] == 1  # only the exact-match sample survives
+    meta = json.loads(out.attrs["mdt_pairing"])
+    assert meta["n_paired"] == 1
+    assert meta["excluded"]["out_of_time_tolerance"] == 2
+    assert meta["n_paired"] + sum(meta["excluded"].values()) == 3  # invariant
+
+
+def test_time_tolerance_boundary_kept():
+    """A sample exactly at the tolerance boundary is kept."""
+    import pandas as pd
+
+    from mdt.tasks.pairing import _apply_time_tolerance
+
+    paired = xr.Dataset(
+        {"obs": ("time", [1.0])},
+        coords={"time": pd.to_datetime(["2026-05-01T00:30"])},
+    )
+    out = _apply_time_tolerance(paired, pd.to_datetime(["2026-05-01T00:00"]), "30min", "eval")
+    assert out.sizes["time"] == 1
+
+
+# Grid rectilinearization (separable 2-D -> 1-D) and descending-axis sorting
+# live upstream in monet.util.resample._prepare_grid, not in MDT; they are
+# covered by monet's regridder tests. MDT only orchestrates load -> pair ->
+# stats and applies family unit conventions (see test_families.py).
+
+
+def test_pair_data_accepts_time_tolerance_kwarg(mocker):
+    """time_tolerance is consumed by MDT, not forwarded to monet.pair."""
+    import pandas as pd
+
+    from mdt.tasks.pairing import pair_data
+
+    source = xr.Dataset(
+        {"mod": ("time", [1.0, 2.0])},
+        coords={"time": pd.to_datetime(["2026-05-01T00:00", "2026-05-01T03:00"])},
+    )
+    target = xr.Dataset(
+        {"obs": ("time", [1.0])},
+        coords={"time": pd.to_datetime(["2026-05-01T00:10"])},
+    )
+    fake_pair = mocker.patch("monet.util.combinetool.pair", return_value=target)
+    pair_data("eval", "nearest", source, target, {"time_tolerance": "30min"})
+    assert "time_tolerance" not in fake_pair.call_args.kwargs
+
+
+def test_lazy_pairing_preserves_backend_owner_through_xarray_transforms(mocker):
+    """Lazy outputs must keep the native regridding weights alive until closed."""
+    import pandas as pd
+
+    from mdt.tasks.pairing import pair_data
+
+    times = pd.to_datetime(["2026-05-02", "2026-05-01"])
+    source = xr.Dataset({"mod": ("time", [1.0, 2.0])}, coords={"time": times})
+    paired = source.chunk(time=1)
+    cleanup = mocker.Mock()
+    paired.set_close(cleanup)
+    mocker.patch("monet.util.combinetool.pair", return_value=paired)
+
+    result = pair_data("eval", "nearest", source, source, {"materialize": False})
+    assert result.time.values[0] < result.time.values[1]
+    cleanup.assert_not_called()
+    result.close()
+    cleanup.assert_called_once_with()

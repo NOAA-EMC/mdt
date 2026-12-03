@@ -21,9 +21,9 @@ dependencies = [
     "requests",
     "ujson",
     "monetio[icechunk] @ git+https://github.com/bbakernoaa/monetio.git@547c89b6e5896a3598f7afc0a2ebb2b449e1280a",
-    "monet @ git+https://github.com/bbakernoaa/monet.git@0529c0793e4599259d8717f597accec5ec202c21",
+    "monet @ git+https://github.com/bbakernoaa/monet.git@39c7e5f2a3bf4e501b9b1e57d5171208c6820810",
     "monet-stats @ git+https://github.com/noaa-oar-arl/monet-stats.git@a68a259df08dd9a770983e7754caa39f2797bf60",
-    "monet-plots @ git+https://github.com/bbakernoaa/monet-plots.git@d116a63fbe61cf2856b955bf527701629fe26d15",
+    "monet-plots @ git+https://github.com/bbakernoaa/monet-plots.git@7a58a47c8e7e0a9869987d8d73ae9a16120161ce",
 ]
 
 [project.scripts]
@@ -31,7 +31,7 @@ mdt = "mdt.cli:main"
 
 [project.optional-dependencies]
 prefect = ["prefect>=3.0.0", "prefect-dask"]
-dask = ["dask", "dask-jobqueue"]
+dask = ["dask", "dask-jobqueue", "zarr>=3", "icechunk>=1.1,<2"]
 cubed = ["cubed", "cubed-xarray"]
 dev = ["ruff", "pytest", "pytest-mock", "hypothesis", "pytest-cov", "mypy", "types-PyYAML", "types-networkx", "pandas-stubs"]
 all = [
@@ -159,7 +159,6 @@ module = [
     "pytest.*",
     "hypothesis.*",
     "xarray.*",
-    "xregrid.*",
     "monetio.*",
     "monet.*",
     "monet_stats.*",
@@ -168,13 +167,14 @@ module = [
     "yaml.*",
     "dask.*",
     "dask_jobqueue.*",
+    "distributed.*",
     "prefect.*",
     "prefect_dask.*",
     "ecflow.*",
-    "esmpy.*",
     "icechunk.*",
     "pandas.*",
     "matplotlib.*",
+    "cartopy.*",
 ]
 ignore_missing_imports = true
 

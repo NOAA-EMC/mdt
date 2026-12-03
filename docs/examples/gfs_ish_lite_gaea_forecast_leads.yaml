@@ -1,0 +1,74 @@
+# Two-lead pilot configuration. Run prep from a data-access node; submit the generated
+# compute script after prep completes. Set account, spill path, and per-worker
+# memory based on the actual allocation before submission.
+data:
+  gfs_model:
+    type: gfs
+    kwargs:
+      dates: ["2023-08-06", "2023-08-07", "2023-08-08", "2023-08-09"]
+      lead_time: [0, 24]
+      filters:
+        typeOfFirstFixedSurface: 103
+        shortName: TMP
+      isel: {height_above_ground: 0}
+      rename: {temperature: TMP_2maboveground, TMP: TMP_2maboveground}
+      offset: {TMP_2maboveground: -273.15}
+  ish_lite_obs:
+    type: ish_lite
+    kwargs:
+      dates: ["2023-08-06", "2023-08-10"]
+
+prep:
+  store_dir: ./zarr_stores/gfs_ish_lite_leads_prep
+  summary_file: ./gfs_ish_lite_leads_prep.json
+
+pairing:
+  pair_gfs_ish:
+    source: gfs_model
+    target: ish_lite_obs
+    method: nearest
+    forecast_leads: [0h, 24h]
+    kwargs:
+      time_tolerance: 3h
+      materialize: false
+
+statistics:
+  surface_temperature:
+    input: pair_gfs_ish
+    metrics: [rmse, mb, mae, mse]
+    kwargs: {obs_var: temp, mod_var: TMP_2maboveground, savename: gfs_ish_lead_stats.csv}
+
+plots:
+  temperature_scatter:
+    input: pair_gfs_ish
+    type: scatter
+    kwargs: {x: temp, y: TMP_2maboveground, savename: gfs_ish_lead_scatter.png}
+
+save:
+  matched_temperature:
+    input: pair_gfs_ish
+    backend: zarr
+    url: ./gfs_ish_lead_pairs.zarr
+
+execution:
+  orchestrator: dask
+  dask_interface: hsn0
+  allocation:
+    nodes: 1
+    ntasks_per_node: 8
+    cpus_per_task: 4
+    worker_memory_limit: 2GiB
+    worker_local_directory: /tmp/mdt-dask
+    walltime: "01:00:00"
+    account: your-project
+    partition: batch
+    slurm_cluster: c6
+  clusters:
+    compute: {mode: allocation}
+  bounded_run:
+    window_days: 1
+    max_live_windows: 2
+    max_pairings: 2
+    max_statistics: 2
+    max_plots: 1
+    checkpoint_dir: ./zarr_stores/gfs_ish_lite_leads_pairs

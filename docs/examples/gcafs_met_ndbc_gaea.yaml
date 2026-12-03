@@ -1,0 +1,150 @@
+# GCAFS surface meteorology vs NDBC buoys — feature 002 US4 (live surface-met
+# template while the ISD/ISH archive ends in 2025; see gcafs_met_ish.yaml).
+#
+# Model fields (1-degree flux product, verified in gcafs.t12z.flux.1p00.f*.grib2):
+#   TMP/DPT @ 2 m (K), UGRD/VGRD @ 10 m (m/s), PRES @ surface (Pa).
+#   MDT auto-derives WSPD_10maboveground from UGRD/VGRD at load.
+# Obs (NDBC realtime, anonymous HTTPS, ~45-day window):
+#   air_temperature/dew_point_temperature (degC -> K via family conventions),
+#   air_pressure (hPa -> Pa), wind_speed (m/s).
+#   Note: buoy pressure is near sea level; over ocean the model surface
+#   pressure is a fair match (documented assumption).
+#
+# Period: GCAFS October 2026 cycles (12z, leads 0-21 h) overlap the buoy
+# realtime window. Observations outside the model valid-time span are
+# excluded by the pairing time tolerance and counted (no silent drops).
+#
+# Stage 1 - PREP (DTN/login):  mdt prep docs/examples/gcafs_met_ndbc_gaea.yaml
+# Stage 2 - COMPUTE:          mdt script docs/examples/gcafs_met_ndbc_gaea.yaml -o run_met_analysis.slurm
+#                             sbatch run_met_analysis.slurm
+
+data:
+  gcafs_met:
+    type: "gefs"
+    kwargs:
+      # Cycles Oct 15-31 (glob has no brace expansion; three patterns).
+      files:
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026101[5-9]/12/products/atmos/grib2/1p00/gcafs.t12z.flux.1p00.f0[012]*.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026102?/12/products/atmos/grib2/1p00/gcafs.t12z.flux.1p00.f0[012]*.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026103[01]/12/products/atmos/grib2/1p00/gcafs.t12z.flux.1p00.f0[012]*.grib2
+      filters:
+        shortName: ["TMP", "DPT", "UGRD", "VGRD", "PRES"]
+        typeOfFirstFixedSurface: [103, 105, 1]
+      sel:
+        lead_time: [0, 3, 6, 9, 12, 15, 18, 21]
+    zarr_store:
+      enabled: true
+      backend: "icechunk"
+      icechunk_url: "./zarr_stores/gcafs_met_icechunk"
+      max_scan_attempts: 5
+      network_timeout: 300.0
+      max_concurrent_requests: 4
+
+  ndbc_obs:
+    type: "ndbc"
+    family: ndbc
+    options:
+      stations: ["44009", "44013", "44008", "44025"]   # verified live realtime files
+      years: [2026]
+      # Explicit: October 2026 historical files are not published yet; the
+      # realtime2 files hold the last ~45 days, which covers the period.
+      realtime: true
+      n_procs: 4
+
+prep:
+  store_dir: ./zarr_stores
+  summary_file: prep_summary_met.json
+
+pairing:
+  pair_gcafs_ndbc:
+    source: "gcafs_met"
+    target: "ndbc_obs"
+    method: "bilinear"
+    kwargs:
+      time_tolerance: "90min"
+
+statistics:
+  temp_stats:
+    input: "pair_gcafs_ndbc"
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "air_temperature"
+      mod_var: "TMP"
+      savename: "gcafs_ndbc_temp_stats.md"
+  dewpoint_stats:
+    input: "pair_gcafs_ndbc"
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "dew_point_temperature"
+      mod_var: "DPT"
+      savename: "gcafs_ndbc_dewpoint_stats.md"
+  wind_stats:
+    input: "pair_gcafs_ndbc"
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "wind_speed"
+      mod_var: "WSPD_10maboveground"
+      savename: "gcafs_ndbc_wind_stats.md"
+  pressure_stats:
+    input: "pair_gcafs_ndbc"
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "air_pressure"
+      mod_var: "PRES"
+      savename: "gcafs_ndbc_pressure_stats.md"
+
+plots:
+  temp_spatial:
+    input: "pair_gcafs_ndbc"
+    type: "spatial_bias_scatter"
+    kwargs:
+      savename: "gcafs_ndbc_temp_spatial.png"
+      title: "GCAFS vs NDBC 2m Temperature Bias"
+      col1: "air_temperature"
+      col2: "TMP"
+      cbar_kwargs:
+        label: "T Bias (Model - Obs, K)"
+      lon_coord: "longitude"
+      lat_coord: "latitude"
+  wind_scatter:
+    input: "pair_gcafs_ndbc"
+    type: "scatter"
+    kwargs:
+      var1: "wind_speed"
+      var2: "WSPD_10maboveground"
+      savename: "gcafs_ndbc_wind_scatter.png"
+      title: "GCAFS vs NDBC 10m Wind Speed"
+      alpha: 0.7
+  # Note: a timeseriesstat plot over the full ~45-day hourly buoy record is
+  # GIL-bound and very slow; omitted here. Add it with a coarser freq or a
+  # shorter paired period if a time-resolved figure is needed.
+
+execution:
+  orchestrator: dask
+  dask_interface: hsn0
+  default_cluster: compute
+  clusters:
+    compute:
+      mode: allocation
+    service:
+      mode: local
+      workers: 1
+  allocation:
+    nodes: 1
+    ntasks_per_node: 4
+    cpus_per_task: 8
+    walltime: "00:30:00"
+    account: bil-fire3
+    partition: batch
+    slurm_cluster: c6
+    interface: hsn0
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python
+  prep_allocation:
+    cpus: 4
+    walltime: "01:00:00"
+    account: bil-fire3
+    partition: dtn_f5_f6
+    slurm_cluster: es
+    extra_directives:
+      - "--constraint=f6"
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python

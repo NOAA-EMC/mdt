@@ -97,8 +97,15 @@ data:
         lead_time: [lead_time, forecast_period, step]
 ```
 
-Use `sel` to choose cycles or lead values before normalization, for example
-`sel: {lead_time: 6}`.
+Use `sel` to choose cycles or lead values after normalization, for example
+`sel: {lead_time: 6}` or a list such as `sel: {lead_time: [0, 3, 6]}`. Numbers
+are hours (the same units as the readers' `lead_time` option); strings like
+`"6 hours"` also work. Selection also works when
+forecast coordinates repeat across cycles: repeated lead times (and repeated
+valid times) are matched by value instead of label indexing. Multi-cycle local
+GRIB inputs often contain overlapping valid times (one cycle's 24 h forecast
+equals the next cycle's analysis); select the leads to analyze so the pairing
+`time` axis stays unique.
 
 ---
 
@@ -184,9 +191,13 @@ statistics:
 
 Generate visualizations.
 
-*   **`input`**: The name of a pairing, statistics, or data task.
-*   **`type`**: The type of plot (e.g., `spatial`, `scatter`, `timeseries`).
+*   **`input`**: The name of a pairing, statistics, or data task. Pass a **list**
+    to feed one figure from several statistics tasks (used by `scorecard`).
+*   **`type`**: The type of plot (e.g. `spatial`, `scatter`, `timeseries`, or one
+    of the verification figures below).
 *   **`kwargs`**: Arguments passed to the plotting function.
+*   **`regions` / `region_mask`**: Optional. Names are resolved by MONET; a
+    `{region}` placeholder in `savename` produces one figure per region.
 
 ```yaml
 plots:
@@ -197,6 +208,50 @@ plots:
       savename: "cmaq_map.png"
 ```
 
+### Aggregate verification figures
+
+These five types are built by `mdt.tasks.verification_plots`: MDT assembles the
+long-format table and MONET's `monet_plots` classes render it.
+
+| `type` | Input | Purpose |
+| --- | --- | --- |
+| `scorecard` | statistics task(s) | Region × variable grid of one metric. Colours are scaled per column so kelvin, pascal and m/s can share a figure; cells are annotated with the real value. `value` picks the metric, `x`/`y` the axes, `labels` names each series, `normalize: none` to disable column scaling. |
+| `ridgeline` | paired data | Joyplot of the model−observation error distribution per region. `value` is `error`, `obs` or `mod`; `group_dim` defaults to `region`. |
+| `radar` | paired data | Normalized skill polygon per region (`monet_plots.verification_metrics.compute_radar_metrics`). `metrics` selects the spokes; `max_points` subsamples large grids. |
+| `performance` | paired data | Roebber performance diagram of POD vs success ratio for thresholded events. `thresholds` is the event definition (required) and each threshold becomes one point. |
+| `statsmap` | statistics task with `dim` | Map of a *field* statistic, e.g. per-grid-cell RMSE from `kwargs: dim: [time]`. `value` picks the metric. |
+
+Two notes that matter in practice:
+
+*   `scorecard` and `statsmap` consume **statistics results**, so their cells are
+    the numbers the run already reported — no second reduction pass.
+*   `scorecard` across several variables must scale colours per column: a
+    pressure RMSE of 20,000 Pa would otherwise flatten a 3 K temperature RMSE to
+    a single shade.
+
+```yaml
+plots:
+  scorecard_rmse:
+    input: [temp_stats, wind_stats]
+    type: "scorecard"
+    kwargs:
+      value: "rmse"
+      x: "variable"
+      y: "region"
+      lower_is_better: true
+      labels: {temp_stats: "T2m (K)", wind_stats: "WSPD (m/s)"}
+      savename: "scorecard_rmse.png"
+  ridge_temp_error:
+    input: "pair_obs_model"
+    type: "ridgeline"
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "TMP"
+      value: "error"
+      x_range: [-8.0, 8.0]
+      savename: "ridge_temp_error.png"
+```
+
 ---
 
 ## 6. `execution` Section
@@ -205,14 +260,14 @@ Configure how and where tasks are executed.
 
 *   **`default_cluster`**: The name of the cluster to use for tasks (defaults to `compute`).
 *   **`clusters`**: A dictionary of cluster definitions.
-*   **`pairing_mode`**: Local pairing scheduling mode: `serial` (default) avoids concurrent ESMF calls; `concurrent` allows independent pairing tasks to run in parallel. Task dependencies are respected in both modes.
+*   **`pairing_mode`**: Local pairing scheduling mode: `serial` (default) runs pairing tasks one at a time; `concurrent` allows independent pairing tasks to run in parallel. Task dependencies are respected in both modes.
 *   **`ecflow_poll_interval`**: Seconds between ecFlow status checks (default: `5`; must be positive).
 *   **`ecflow_timeout`**: Maximum seconds to wait for an ecFlow suite (default: `86400`, one day). Set to `null` for an unbounded wait.
 *   **`ecflow_data_dir`**: Shared POSIX root for intermediate ecFlow task artifacts. Defaults to `<task_script_dir>/<suite_name>/data`; MDT creates a unique run directory beneath it. Every ecFlow execution node must see the same path. Xarray results use Zarr; non-data plot outputs are not handed to downstream tasks.
 
 ```yaml
 execution:
-  pairing_mode: serial  # Use concurrent only when parallel ESMF pairing is supported in your environment.
+  pairing_mode: serial  # Use concurrent to run independent pairings in parallel.
   default_cluster: "local_cpu"
   clusters:
     local_cpu:

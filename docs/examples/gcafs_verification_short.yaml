@@ -1,0 +1,535 @@
+# === GCAFS multi-model verification — SHORT TEST (3 days) ==================
+#
+# This is the fast twin of gcafs_verification_6month.yaml. The two files are
+# deliberately IDENTICAL except for sampling (model globs, observation dates,
+# figure region lists), so a pass here validates the real 6-month run's code
+# path end to end in minutes.
+#
+#   mdt prep   docs/examples/gcafs_verification_short.yaml
+#   mdt script docs/examples/gcafs_verification_short.yaml -o run_verify_short.slurm
+#   sbatch run_verify_short.slurm
+#
+# WHAT THIS EVALUATES
+# -------------------
+# Models (all compared against the same observations, stacked on a `model`
+# dimension so every figure shows them side by side):
+#   * GCAFS      -- local archive, model/atmos/master/gcafs.t12z.sflux.*
+#   * GEFS ctrl  -- ensemble CONTROL member (gec00), remote anonymous AWS
+#
+# Aerosol models:
+#   * GCAFS      -- tot_pm25_param193 from the master stream
+#   * GEFS-Aerosol -- tot_pm25_param193, remote
+#
+# Observations:
+#   * GHCNh   -- globally stratified AR6 subset (1 station ID per line)
+#   * OpenAQ  -- US AirNow PM2.5 sites
+#   * ERA5    -- GRIDDED analysis, used only for spatial statistics maps
+#
+# Regions: MONET's vendored IPCC AR6 mask (`ipcc_ar6`) supplies both the label
+# variable at pairing and the region list for statistics and figures. MONET owns
+# region definitions; MDT only asks for a mask by name.
+#
+# FIGURES
+#   statistics tables   one per region per variable per model
+#   scorecard           region x variable(x model), coloured by RMSE and by bias
+#   ridgeline           error distribution per region AND model
+#   radar               normalized skill, one chart per region, all models
+#   taylor              one diagram per region, models overlaid
+#   performance         warm-event exceedance, one marker set per model
+#   timeseriesstat      domain-mean error through time
+#   spatial_bias_scatter per-region station bias panels
+#   statsmap            per-cell RMSE/bias fields from the GRIDDED ERA5 pairing
+#
+# DELIBERATELY NOT INCLUDED (and why)
+#   * precipitation performance diagrams: GCAFS APCP is a 6-hourly accumulator
+#     while GHCNh precipitation is hourly, so event windows do not align. A
+#     correct comparison needs accumulation-window metadata from the model.
+#     Performance diagrams therefore use instantaneous temperature exceedance.
+#   * radiation: needs the SURFRAD/SOLRAD sites (separate example, because the
+#     site list and QC handling are their own concern).
+#   * GHRSST: current GCAFS output has no ocean skin temperature field.
+#
+# NOTE ON GEFS-AEROSOL FILTERS: the chem file's .idx labels (AOTK, PMTF, PMTC)
+# are wgrib2 names and do NOT match grib2io shortNames, so a shortName filter
+# silently matches nothing. The chem file is read whole (26 MB) instead.
+
+data:
+  # ---------------------------------------------------------------------
+  # GCAFS surface meteorology (LOCAL, 0.25 deg sflux stream).
+  # sflux is used for met because it ships a .idx (fast metadata scan) and
+  # carries TMP/DPT@2m, UGRD/VGRD@10m, PRES, RH.
+  # ---------------------------------------------------------------------
+  gcafs_met:
+    type: "gefs"
+    kwargs:
+      files:
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-3]/12/model/atmos/master/gcafs.t12z.sflux.f000.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-3]/12/model/atmos/master/gcafs.t12z.sflux.f006.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-3]/12/model/atmos/master/gcafs.t12z.sflux.f012.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-3]/12/model/atmos/master/gcafs.t12z.sflux.f018.grib2
+      filters:
+        shortName: ["TMP", "DPT", "UGRD", "VGRD", "PRES", "RH"]
+        # 105 = 2 m above ground, 103 = 10 m above ground, 1 = surface.
+        typeOfFirstFixedSurface: [103, 105, 1]
+      sel:
+        lead_time: [0, 6, 12, 18]
+    zarr_store:
+      enabled: true
+      backend: "icechunk"
+      icechunk_url: "./zarr_stores/gcafs_verify_met_short_icechunk"
+      max_scan_attempts: 5
+      network_timeout: 900.0
+      max_concurrent_requests: 8
+
+  # ---------------------------------------------------------------------
+  # GCAFS PM2.5 (LOCAL, master stream). The master stream has no .idx, so it
+  # is scanned directly; it is the only GCAFS stream carrying the speciated
+  # aerosol mass fields.
+  # ---------------------------------------------------------------------
+  gcafs_aer:
+    type: "gefs"
+    kwargs:
+      files:
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-3]/12/model/atmos/master/gcafs.t12z.master.f000.grib2
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-3]/12/model/atmos/master/gcafs.t12z.master.f006.grib2
+      filters:
+        shortName: ["tot_pm25_param193"]
+        typeOfFirstFixedSurface: 1
+      sel:
+        lead_time: [0, 6]
+    zarr_store:
+      enabled: true
+      backend: "icechunk"
+      icechunk_url: "./zarr_stores/gcafs_verify_aer_short_icechunk"
+      max_scan_attempts: 5
+      network_timeout: 900.0
+      max_concurrent_requests: 8
+
+  # ---------------------------------------------------------------------
+  # GEFS control member (REMOTE, anonymous AWS).
+  #
+  # pgrb2s.0p25 is chosen deliberately: the other small stream (pgrb2a) has no
+  # dewpoint, and pgrb2b is ~7x larger. pgrb2s is the only compact stream with
+  # TMP + DPT + UGRD + VGRD + PRES + RH together.
+  #
+  # No `rename`: monetio's NCEP harmonization already maps GRIB shortNames on
+  # BOTH models (TMP -> temperature, DPT -> dew_point_temperature, ...), and
+  # that shared naming is what makes the two models comparable. Renaming one
+  # side back to GRIB names would leave the models describing the same
+  # quantity under different names and the pairing would score against NaN.
+  # ---------------------------------------------------------------------
+  gefs_ctrl:
+    type: "gefs"
+    kwargs:
+      product: "gec00.tHHz.pgrb2s.0p25"
+      hour: 12
+      dates: ["2026-05-01", "2026-05-02", "2026-05-03"]
+      lead_time: [0, 6, 12, 18]
+      source: aws
+      filters:
+        shortName: ["TMP", "DPT", "UGRD", "VGRD", "PRES", "RH"]
+        typeOfFirstFixedSurface: [103, 105, 1]
+    zarr_store:
+      enabled: true
+      backend: "icechunk"
+      icechunk_url: "./zarr_stores/gefs_ctrl_verify_short_icechunk"
+      max_scan_attempts: 5
+      network_timeout: 600.0
+      max_concurrent_requests: 4
+
+  # GEFS-Aerosol (REMOTE). Emits tot_pm25_param193 — the same name GCAFS uses,
+  # so the PM2.5 comparison needs no renaming either.
+  gefs_aer:
+    type: "gefs"
+    kwargs:
+      product: "aerosol"
+      hour: 12
+      dates: ["2026-05-01", "2026-05-02", "2026-05-03"]
+      lead_time: [0, 6]
+      source: aws
+      # No `filters` — see the NOTE at the top of this file.
+    zarr_store:
+      enabled: true
+      backend: "icechunk"
+      icechunk_url: "./zarr_stores/gefs_aer_verify_short_icechunk"
+      max_scan_attempts: 5
+      network_timeout: 600.0
+      max_concurrent_requests: 4
+
+  # ---------------------------------------------------------------------
+  # Observations
+  # ---------------------------------------------------------------------
+  ghcnh_obs:
+    type: "ghcnh"
+    family: ghcnh
+    options:
+      start_date: "2026-05-01"
+      end_date: "2026-05-03"
+      # Globally stratified AR6 subset (<=20 stations/region), one ID per line.
+      stations_file: "docs/examples/data/ghcnh_ar6_global_stations.txt"
+      variables:
+        - temperature
+        - dew_point_temperature
+        - station_level_pressure
+        - wind_speed
+        - wind_direction
+        - relative_humidity
+      layout: parquet
+
+  openaq_pm25:
+    type: "openaq_aws"
+    family: openaq
+    options:
+      dates: ["2026-05-01", "2026-05-02", "2026-05-03"]
+      siteid: ["1000", "1001", "1002", "1003", "1005", "1006", "1008", "1009"]
+      wide_fmt: true
+
+  # GRIDDED reference, used only for the spatial statistics maps.
+  era5_obs:
+    type: "era5"
+    family: era5
+    options:
+      source: aws            # anonymous public archive, no credentials
+      variables: ["temperature_2m", "u_wind_10m", "v_wind_10m"]
+      dates: ["2026-05-01", "2026-05-02"]
+
+prep:
+  store_dir: ./zarr_stores
+  summary_file: prep_summary_verify_short.json
+  # A multi-month station record exceeds the 8 GB default Dask worker limit in
+  # a single save task; the scheduler then refuses to schedule it.
+  memory_limit: "24GB"
+  workers: 1
+  threads_per_worker: 4
+
+# -------------------------------------------------------------------------
+# Pairings. `sources` (plural) stacks models on a `model` dimension, which is
+# what lets one figure show the head-to-head comparison.
+# -------------------------------------------------------------------------
+pairing:
+  pair_met_multi:
+    sources: ["gcafs_met", "gefs_ctrl"]
+    target: "ghcnh_obs"
+    method: "bilinear"
+    mask: giorgi              # MONET attaches the AR6 label here
+    kwargs:
+      time_tolerance: "3h"
+
+  pair_aer_multi:
+    sources: ["gcafs_aer", "gefs_aer"]
+    target: "openaq_pm25"
+    method: "bilinear"
+    kwargs:
+      time_tolerance: "90min"
+
+  # Gridded pairing: same grid both sides, so the statistics keep their
+  # horizontal structure instead of collapsing to one number.
+  pair_era5_grid:
+    source: "gcafs_met"
+    target: "era5_obs"
+    method: "bilinear"
+    mask: giorgi
+    kwargs:
+      time_tolerance: "3h"
+
+statistics:
+  # ---- Point verification (multi-model x region) ----------------------
+  temp_stats:
+    input: "pair_met_multi"
+    region_mask: ipcc_ar6
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "temperature"
+      savename: "gcafs_verify_temp_{region}.md"
+  dewpoint_stats:
+    input: "pair_met_multi"
+    region_mask: giorgi
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "dew_point_temperature"
+      mod_var: "dew_point_temperature"
+      savename: "gcafs_verify_dewpoint_{region}.md"
+  wind_stats:
+    input: "pair_met_multi"
+    region_mask: giorgi
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "wind_speed"
+      # Derived from u/v on both models, so the comparison is like-for-like.
+      mod_var: "WSPD_10maboveground"
+      savename: "gcafs_verify_wind_{region}.md"
+  pressure_stats:
+    input: "pair_met_multi"
+    region_mask: giorgi
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      # GHCNh station_level_pressure is the model's surface PRES quantity;
+      # sea_level_pressure would need a model SLP field.
+      obs_var: "station_level_pressure"
+      mod_var: "pressure"
+      savename: "gcafs_verify_pressure_{region}.md"
+  humidity_stats:
+    input: "pair_met_multi"
+    region_mask: giorgi
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "relative_humidity"
+      mod_var: "relative_humidity"
+      savename: "gcafs_verify_humidity_{region}.md"
+  pm25_stats:
+    input: "pair_aer_multi"
+    region_mask: giorgi
+    regions: all
+    metrics: ["rmse", "mb", "mae", "r2", "fac2"]
+    kwargs:
+      obs_var: "pm25_ugm3"
+      mod_var: "tot_pm25_param193"
+      savename: "gcafs_verify_pm25_{region}.md"
+
+  # ---- Gridded field statistics (dim=[time] keeps the map) -----------
+  # A representative region subset: every region would mean 58 maps per
+  # metric, which is mostly redundant for a spatial-structure figure.
+  era5_temp_field:
+    input: "pair_era5_grid"
+    region_mask: giorgi
+    regions: ["WNA", "ENA", "MED", "EAS", "WAF", "SAS"]
+    metrics: ["rmse", "mb"]
+    kwargs:
+      obs_var: "temperature_2m"
+      mod_var: "temperature"
+      dim: ["time"]
+      savename: "gcafs_verify_era5_temp_{region}.md"
+  era5_wind_field:
+    input: "pair_era5_grid"
+    region_mask: giorgi
+    regions: ["WNA", "ENA", "MED", "EAS", "WAF", "SAS"]
+    metrics: ["rmse", "mb"]
+    kwargs:
+      obs_var: "u_wind_10m"
+      mod_var: "u_wind"
+      dim: ["time"]
+      savename: "gcafs_verify_era5_wind_{region}.md"
+
+plots:
+  # ---- Scorecards: the head-to-head summary ---------------------------
+  scorecard_rmse:
+    input: [temp_stats, dewpoint_stats, wind_stats, pressure_stats, humidity_stats]
+    type: "scorecard"
+    kwargs:
+      value: "rmse"
+      x: "variable"
+      y: "region"
+      cmap: "YlOrRd"
+      lower_is_better: true
+      labels:
+        temp_stats: "T2m (K)"
+        dewpoint_stats: "Td2m (K)"
+        wind_stats: "WSPD (m/s)"
+        pressure_stats: "Psta (Pa)"
+        humidity_stats: "RH (%)"
+      title: "GCAFS vs GEFS control: RMSE by AR6 region"
+      savename: "gcafs_verify_scorecard_rmse.png"
+  scorecard_bias:
+    input: [temp_stats, dewpoint_stats, wind_stats, pressure_stats, humidity_stats]
+    type: "scorecard"
+    kwargs:
+      value: "mb"
+      x: "variable"
+      y: "region"
+      cmap: "RdBu_r"
+      center: 0.0
+      labels:
+        temp_stats: "T2m (K)"
+        dewpoint_stats: "Td2m (K)"
+        wind_stats: "WSPD (m/s)"
+        pressure_stats: "Psta (Pa)"
+        humidity_stats: "RH (%)"
+      title: "GCAFS vs GEFS control: bias by AR6 region (model - obs)"
+      savename: "gcafs_verify_scorecard_bias.png"
+  # Region x metric for temperature alone: separates bias from scatter.
+  scorecard_temp_metrics:
+    input: "temp_stats"
+    type: "scorecard"
+    kwargs:
+      x: "metric"
+      y: "region"
+      cmap: "YlOrRd"
+      title: "GCAFS vs GEFS control: 2 m temperature, region x metric"
+      savename: "gcafs_verify_scorecard_temp_metrics.png"
+
+  # ---- Ridgeline: one ridge per region AND model ----------------------
+  ridge_temp_error:
+    input: "pair_met_multi"
+    type: "ridgeline"
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "temperature"
+      group_dim: "region"
+      value: "error"
+      x_range: [-12.0, 12.0]
+      overlap: 0.6
+      cmap: "coolwarm"
+      title: "GCAFS vs GEFS control: 2 m temperature error by region"
+      savename: "gcafs_verify_ridge_temp_error.png"
+  ridge_wind_error:
+    input: "pair_met_multi"
+    type: "ridgeline"
+    kwargs:
+      obs_var: "wind_speed"
+      mod_var: "WSPD_10maboveground"
+      group_dim: "region"
+      value: "error"
+      x_range: [-8.0, 8.0]
+      overlap: 0.6
+      cmap: "viridis"
+      title: "GCAFS vs GEFS control: 10 m wind speed error by region"
+      savename: "gcafs_verify_ridge_wind_error.png"
+
+  # ---- Radar: every model as its own series, one chart per region -----
+  radar_temp:
+    input: "pair_met_multi"
+    regions: ["WNA", "ENA", "MED"]
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "temperature"
+      metrics: ["R", "NMB", "NME", "RMSE", "MAE", "d1", "E1"]
+      title: "2 m temperature normalized skill"
+      savename: "gcafs_verify_radar_temp_{region}.png"
+
+  # ---- Taylor: models overlay on one diagram per region ---------------
+  taylor_temp:
+    input: "pair_met_multi"
+    regions: ["WNA", "MED"]
+    kwargs:
+      var1: "temperature"
+      var2: "temperature"
+      label1: "GHCNh"
+      show_error_table: true
+      savename: "gcafs_verify_taylor_temp_{region}.png"
+
+  # ---- Performance: warm-event exceedance, per model ------------------
+  perf_temp_warm:
+    input: "pair_met_multi"
+    regions: ["WNA", "MED"]
+    kwargs:
+      obs_var: "temperature"
+      mod_var: "temperature"
+      thresholds: [283.15, 293.15, 303.15]     # 10 / 20 / 30 degC
+      label: "level"
+      title: "Warm-event performance (T2m thresholds)"
+      savename: "gcafs_verify_perf_temp_{region}.png"
+
+  # ---- Timeseries statistics ------------------------------------------
+  timeseries_temp_bias:
+    input: "pair_met_multi"
+    type: "timeseriesstat"
+    kwargs:
+      var1: "temperature"
+      var2: "temperature"
+      freq: "1D"
+      title: "2 m temperature error through time (all stations, both models)"
+      savename: "gcafs_verify_timeseries_temp.png"
+  timeseries_wind_bias:
+    input: "pair_met_multi"
+    type: "timeseriesstat"
+    kwargs:
+      var1: "wind_speed"
+      var2: "WSPD_10maboveground"
+      freq: "1D"
+      title: "10 m wind speed error through time (all stations, both models)"
+      savename: "gcafs_verify_timeseries_wind.png"
+
+  # ---- Station bias panels --------------------------------------------
+  temp_bias_maps:
+    input: "pair_met_multi"
+    region_mask: ipcc_ar6
+    regions: ["WNA", "ENA"]
+    type: "spatial_bias_scatter"
+    kwargs:
+      savename: "gcafs_verify_temp_bias_{region}.png"
+      title: "2 m temperature bias vs GHCNh"
+      col1: "temperature"
+      col2: "temperature"
+      cbar_kwargs:
+        label: "T Bias (Model - Obs, K)"
+      lon_coord: "longitude"
+      lat_coord: "latitude"
+
+  # ---- Spatial statistics maps (GRIDDED reference) --------------------
+  era5_temp_rmse_map:
+    input: "era5_temp_field"
+    type: "statsmap"
+    kwargs:
+      value: "rmse"
+      cmap: "YlOrRd"
+      cbar_kwargs:
+        label: "T RMSE (K)"
+      title: "GCAFS vs ERA5 2 m temperature RMSE"
+      savename: "gcafs_verify_statsmap_temp_rmse_{region}.png"
+  era5_temp_bias_map:
+    input: "era5_temp_field"
+    type: "statsmap"
+    kwargs:
+      value: "mb"
+      cmap: "RdBu_r"
+      cbar_kwargs:
+        label: "T Bias (Model - Obs, K)"
+      title: "GCAFS vs ERA5 2 m temperature bias"
+      savename: "gcafs_verify_statsmap_temp_bias_{region}.png"
+  era5_wind_rmse_map:
+    input: "era5_wind_field"
+    type: "statsmap"
+    kwargs:
+      value: "rmse"
+      cmap: "YlOrRd"
+      cbar_kwargs:
+        label: "U RMSE (m/s)"
+      title: "GCAFS vs ERA5 10 m u-wind RMSE"
+      savename: "gcafs_verify_statsmap_wind_rmse_{region}.png"
+
+  # ---- Aerosol scatter ------------------------------------------------
+  pm25_scatter:
+    input: "pair_aer_multi"
+    type: "scatter"
+    kwargs:
+      var1: "pm25_ugm3"
+      var2: "tot_pm25_param193"
+      title: "GCAFS and GEFS-Aerosol vs OpenAQ PM2.5"
+      alpha: 0.6
+      savename: "gcafs_verify_pm25_scatter.png"
+
+execution:
+  orchestrator: dask
+  dask_interface: hsn0
+  default_cluster: compute
+  clusters:
+    compute:
+      mode: allocation
+    service:
+      mode: local
+      workers: 1
+  allocation:
+    nodes: 1
+    ntasks_per_node: 4
+    cpus_per_task: 8
+    walltime: "00:40:00"
+    account: bil-fire3
+    partition: batch
+    slurm_cluster: c6
+    interface: hsn0
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python
+  prep_allocation:
+    cpus: 4
+    walltime: "02:00:00"
+    account: bil-fire3
+    partition: dtn_f5_f6
+    slurm_cluster: es
+    extra_directives:
+      - "--constraint=f6"
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python

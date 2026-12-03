@@ -1,0 +1,133 @@
+# GCAFS surface meteorology vs ISH (ISD-lite) stations — feature 002 US1.
+#
+# ARCHIVE COVERAGE NOTE (verified 2026-11-25): the ISD archive on both AWS
+# (s3://noaa-isd-pds) and the NCEI mirror currently ends in 2025 (isd-history
+# max end 2025-08-28; no 2026 directory). Local GCAFS output covers May-Oct
+# 2026, so this workflow cannot pair until either the ISD archive advances or
+# 2025 model output is available. Prep reports the gap honestly
+# ("No data URLs found") rather than producing empty results — the spec's
+# archive-lag edge case.
+#
+# SUPERSEDED: NOAA's GHCNh (s3://noaa-ghcnh-pds) is the official ISD/ISH
+# successor, updates daily, and covers 2026. Use gcafs_met_ghcnh_gaea.yaml
+# for live station verification; gcafs_met_ndbc_gaea.yaml covers marine
+# surface via buoy realtime (~45 days).
+#
+# When coverage overlaps, run:
+#   mdt prep docs/examples/gcafs_met_ish.yaml
+#   mdt script docs/examples/gcafs_met_ish.yaml -o run_ish_analysis.slurm
+#   sbatch run_ish_analysis.slurm
+
+data:
+  gcafs_met:
+    type: "gefs"
+    kwargs:
+      files:
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-7]/12/products/atmos/grib2/1p00/gcafs.t12z.flux.1p00.f0[012]*.grib2
+      filters:
+        # Same field set as gcafs_era5_surface_gaea.yaml so both workflows
+        # share one prepared store (identical fingerprint).
+        shortName: ["TMP", "DPT", "UGRD", "VGRD", "PRES"]
+        typeOfFirstFixedSurface: [103, 105, 1]
+      sel:
+        lead_time: [0, 3, 6, 9, 12, 15, 18, 21]
+    zarr_store:
+      enabled: true
+      backend: "icechunk"
+      icechunk_url: "./zarr_stores/gcafs_met_may_icechunk"
+      max_scan_attempts: 5
+      network_timeout: 300.0
+      max_concurrent_requests: 4
+
+  ish_obs:
+    type: "ish_lite"
+    family: ish
+    options:
+      dates: ["2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04",
+              "2026-05-05", "2026-05-06", "2026-05-07"]
+      # box order: [latmin, lonmin, latmax, lonmax] — mid-Atlantic/Northeast.
+      box: [36.0, -80.0, 42.0, -72.0]
+      n_procs: 4
+    # Family conventions normalize t2m/dew_pt_temp degC->K and derive
+    # u_wind/v_wind from ws/wdir (meteorological convention).
+    # ISH 'press' is sea-level pressure; the model flux product carries
+    # station pressure (PRES), so pressure comparison is omitted here.
+
+prep:
+  store_dir: ./zarr_stores
+  summary_file: prep_summary_ish.json
+
+pairing:
+  pair_gcafs_ish:
+    source: "gcafs_met"
+    target: "ish_obs"
+    method: "bilinear"
+    kwargs:
+      time_tolerance: "90min"
+
+statistics:
+  temp_stats:
+    input: "pair_gcafs_ish"
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "t2m"
+      mod_var: "TMP"
+      savename: "gcafs_ish_temp_stats.md"
+  dewpoint_stats:
+    input: "pair_gcafs_ish"
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "dew_pt_temp"
+      mod_var: "DPT"
+      savename: "gcafs_ish_dewpoint_stats.md"
+  wind_stats:
+    input: "pair_gcafs_ish"
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "ws"
+      mod_var: "WSPD_10maboveground"
+      savename: "gcafs_ish_wind_stats.md"
+
+plots:
+  temp_spatial:
+    input: "pair_gcafs_ish"
+    type: "spatial_bias_scatter"
+    kwargs:
+      savename: "gcafs_ish_temp_spatial.png"
+      title: "GCAFS vs ISH 2m Temperature Bias"
+      col1: "t2m"
+      col2: "TMP"
+      cbar_kwargs:
+        label: "T Bias (Model - Obs, K)"
+      lon_coord: "longitude"
+      lat_coord: "latitude"
+
+execution:
+  orchestrator: dask
+  dask_interface: hsn0
+  default_cluster: compute
+  clusters:
+    compute:
+      mode: allocation
+    service:
+      mode: local
+      workers: 1
+  allocation:
+    nodes: 1
+    ntasks_per_node: 4
+    cpus_per_task: 8
+    walltime: "00:30:00"
+    account: bil-fire3
+    partition: batch
+    slurm_cluster: c6
+    interface: hsn0
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python
+  prep_allocation:
+    cpus: 4
+    walltime: "01:00:00"
+    account: bil-fire3
+    partition: dtn_f5_f6
+    slurm_cluster: es
+    extra_directives:
+      - "--constraint=f6"
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python
