@@ -149,3 +149,51 @@ mdt run workflow.yaml
 ```
 
 If the default database is already corrupted, move `~/.prefect/prefect.db*` aside; Prefect recreates it on the next run.
+
+### Bounded, lazy verification in a fixed allocation
+
+Use [the GFS/ISH-Lite pilot](examples/gfs_ish_lite_gaea_bounded.yaml) to enable
+`execution.bounded_run` with the same prep/compute commands above. Set the
+project account, paths, and a per-worker memory budget sized for the actual
+worker density and node RAM. Use site-approved local spill storage and a
+shared filesystem for `checkpoint_dir`. If supplying your own Slurm script,
+set `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, and
+`NUMEXPR_NUM_THREADS` to 1 before launching Python. The generated script does
+this for bounded runs.
+
+Pairing builds lazy graphs for disjoint observation time windows and reads the
+model halo needed for matching across window boundaries. The driver schedules
+each window's Zarr write through the shared Dask cluster. Once the write
+finishes, MDT atomically publishes the checkpoint. A rerun with the same
+prepared inputs and pairing configuration reuses it. Keep the files behind
+local Icechunk references immutable for the lifetime of the prepared inputs.
+Use a new checkpoint directory after changing the pairing software or its
+dependencies. An interrupted write is ignored on restart. Hidden attempt directories can
+be removed when their jobs have ended.
+
+The pilot supports merged nearest or bilinear matching of one forecast stream
+against one observation dataset per pairing. Use a finite `time_tolerance`
+and an increasing, unique model valid-time index. Select a single lead when
+forecast cycles overlap on the valid-time axis. For fixed-location xarray
+observations, set `interp_time: true`. Validate the chosen pairing backend
+with a short run before scaling the date range.
+
+Increase the Slurm node count to give admitted lazy graphs more execution
+capacity. The stage limits cap active pipelines and figure groups. They do not
+reserve workers by stage. The pilot defaults are two active pairing windows,
+two statistics groups, and one plot group. Unweighted RMSE, MSE, MAE, and MB
+with basic options use MONET's lazy reductions over the checkpointed series.
+Other metrics and sample-based figures use their existing exact calculations,
+subject to the per-worker input size check. A group that exceeds that budget
+needs a smaller or more selective input or a memory-suitable allocation.
+
+For a statistics or plot group with a single dataset input, set
+`kwargs.input_variables` to the fields it needs (including weights or
+grouping labels when used). MDT projects those variables before applying the
+worker input size check.
+
+Bounded runs stream ordinary local Zarr exports through Dask in chunks and
+allow one export at a time. The driver publishes the result after the write
+completes. Object-valued data that needs normalization and other save
+backends still use the guarded worker path. A saved plot with no downstream
+consumer releases its Matplotlib figures after rendering.

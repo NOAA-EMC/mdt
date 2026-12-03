@@ -11,7 +11,6 @@ from mdt.tasks.statistics import compute_statistics
 
 def test_gefs_openaq_workflow(mocker, tmp_path):
     """Test GEFS-Aerosol model paired with OpenAQ observations."""
-    mocker.patch("mdt.tasks.pairing._ensure_esmf_manager")
     # 1. Setup Mock Data
     times = pd.date_range("2023-01-01", periods=2, freq="h")
     lats = np.linspace(30, 50, 5)
@@ -47,12 +46,7 @@ def test_gefs_openaq_workflow(mocker, tmp_path):
     # Mock Regridder for point pairing
     mock_regridder_obj = MagicMock()
     mock_regridder_obj.side_effect = lambda ds: xr.Dataset({"dust": (("node"), [0.5, 0.6])}, coords={"node": [0, 1], "time": times})
-    mocker.patch("xregrid.Regridder", return_value=mock_regridder_obj)
-    mocker.patch("monet.accessors.base.has_xregrid", True)
-    mocker.patch("monet.util.resample.has_xregrid", True)
-    import xregrid
-
-    mocker.patch("monet.util.resample.Regridder", xregrid.Regridder, create=True)
+    mocker.patch("monet.util.resample.resample", side_effect=lambda source, *_args, **_kwargs: mock_regridder_obj(source))
 
     paired = pair_data("gefs_openaq", "nearest", ds_mod, ds_obs, {"merge": True})
 

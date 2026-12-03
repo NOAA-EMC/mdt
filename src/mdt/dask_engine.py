@@ -216,6 +216,10 @@ class DaskEngine(Engine):
         exec_cfg = self.config.execution
         allocation_mode = self._external_client is not None
 
+        bounded_cfg = exec_cfg.get("bounded_run")
+        if bounded_cfg is not None and not allocation_mode:
+            raise ValueError("Bounded execution requires the fixed allocation driver (python -m mdt.allocation).")
+
         if allocation_mode:
             # Fixed allocation (FR-009): verify prepared caches before any
             # submission; strip retrieval options and point every load at its
@@ -230,6 +234,15 @@ class DaskEngine(Engine):
                         kwargs.pop(key, None)
                     store_path, backend = store_for_dataset(self.config, node_data["name"])
                     kwargs["existing_zarr"] = True
+                    if bounded_cfg is not None:
+                        kwargs["zarr_kwargs"] = {**kwargs.get("zarr_kwargs", {}), "chunks": {}}
+                        kwargs.pop("use_icechunk", None)
+                        kwargs.pop("virtualizarr_backend", None)
+                        if backend == "zarr":
+                            # Prep has already applied these to the materialized
+                            # data. Virtual stores still reference the originals.
+                            for key in ("isel", "sel", "rename", "scale", "offset", "time_axis"):
+                                kwargs.pop(key, None)
                     if backend == "icechunk":
                         kwargs["use_icechunk"] = True
                         kwargs["icechunk_url"] = store_path
@@ -237,6 +250,11 @@ class DaskEngine(Engine):
                         kwargs["store_path"] = store_path
                     node_data["kwargs"] = kwargs
             client = self._external_client
+            if bounded_cfg is not None:
+                from mdt.windowed_pairing import execute_windowed
+
+                allocation = exec_cfg["allocation"]
+                return execute_windowed(client, self.dag, bounded_cfg, allocation["worker_memory_limit"], _task_call)
         else:
             cluster = self._setup_dask_clusters()
             client = Client(cluster)

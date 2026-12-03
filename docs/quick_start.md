@@ -8,7 +8,7 @@ MDT requires Python 3.11+ and several components from the MONET ecosystem. For t
 
 ```bash
 # Create and activate environment
-mamba create -n mdt -c conda-forge python=3.11 esmpy uv c-compiler
+mamba create -n mdt -c conda-forge python=3.11 uv c-compiler cxx-compiler fortran-compiler mpich proj
 mamba activate mdt
 
 # Install MDT with tested dependencies from the committed lockfile
@@ -19,7 +19,7 @@ uv sync --active --frozen --extra prefect --extra dask --inexact
 
 For development, add `--extra dev` to the `uv sync` command. MDT's `prefect` and `dask` extras provide the respective optional runtime packages. MDT does not publish an `ecflow` extra: ecFlow Python bindings and the client are provided by the operational environment.
 
-The default pairing mode is `serial` to avoid concurrent ESMF calls. Set `execution.pairing_mode: concurrent` only when parallel ESMF pairing is supported in your environment.
+The default local pairing mode is `serial`. Set `execution.pairing_mode: concurrent` to run independent pairing tasks in parallel.
 
 ## Running MDT
 
@@ -84,8 +84,8 @@ mdt run simple_eval.yaml
 MDT will automatically load the data, pair the model output to the observation locations, compute the requested statistics, and save a spatial plot.
 
 The locked `uv sync` command reproduces the tested dependency set. `--active`
-uses the activated Conda environment and `--inexact` retains its ESMF bindings.
-A C compiler is required to build the MONET interpolation dependency. Ordinary
-`pip install -e ".[prefect,dask]"` pins the direct MONET revisions but does not
-lock all transitive dependencies. For ecFlow execution, install `ecflow` from
+uses the activated Conda environment and `--inexact` retains site-installed packages.
+Building MONET’s interpolation dependencies requires C, C++, and Fortran compilers and MPI development headers. On HPC, use the site’s supported MPI toolchain. Ordinary
+`pip install -e ".[prefect,dask]"` uses the declared MONET sources but does not
+reproduce the dependency revisions in the lockfile. For ecFlow execution, install `ecflow` from
 Conda Forge in the operational environment; MDT does not install its bindings.

@@ -149,6 +149,17 @@ class ConfigParser:
         if allocation_cfg is not None:
             self._validate_allocation(allocation_cfg)
 
+        bounded_cfg = execution_cfg.get("bounded_run")
+        if bounded_cfg is not None:
+            if "allocation" not in modes or not isinstance(allocation_cfg, dict):
+                raise ValueError("execution.bounded_run requires a fixed Dask allocation.")
+            from mdt.bounded_run import RunLimits
+
+            RunLimits.from_config(bounded_cfg)
+            for key in ("worker_memory_limit", "worker_local_directory"):
+                if not allocation_cfg.get(key):
+                    raise ValueError(f"execution.bounded_run requires execution.allocation.{key}.")
+
         prep_allocation_cfg = execution_cfg.get("prep_allocation")
         if prep_allocation_cfg is not None:
             self._validate_prep_allocation(prep_allocation_cfg)
@@ -400,7 +411,18 @@ class ConfigParser:
                 value = allocation_cfg[key]
                 if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                     raise ValueError(f"Configuration validation failed: execution.allocation.{key} must be a positive integer, got {value!r}.")
-        str_keys = ("memory", "walltime", "account", "partition", "qos", "slurm_cluster", "interface", "python")
+        str_keys = (
+            "memory",
+            "walltime",
+            "account",
+            "partition",
+            "qos",
+            "slurm_cluster",
+            "interface",
+            "python",
+            "worker_memory_limit",
+            "worker_local_directory",
+        )
         for key in str_keys:
             if key in allocation_cfg and allocation_cfg[key] is not None:
                 if not isinstance(allocation_cfg[key], str) or not allocation_cfg[key]:

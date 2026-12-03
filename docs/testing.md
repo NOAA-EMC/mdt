@@ -30,7 +30,7 @@ uv run --active --frozen --all-extras --inexact pytest tests/ -m ecflow --run-ec
 uv run --active --frozen --all-extras --inexact pytest tests/ --run-network --run-ecflow --run-hpc -ra
 ```
 
-Install ecFlow and ESMF using Conda Forge. Network data tests may also require
+Install ecFlow using Conda Forge. Network data tests may also require
 reader-specific packages such as `s3fs` and GRIB backends. HPC tests require the
 site's scheduler, queues, and worker network configuration. The `hpc` marker and
 switch reserve an explicit category for such tests; currently no test submits

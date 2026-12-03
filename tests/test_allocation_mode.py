@@ -237,3 +237,47 @@ def test_runner_entry_wires_slurmrunner(tmp_path, monkeypatch):
     client_cls.assert_called_once()
     assert engine_cls.call_args.kwargs.get("client") is client_cls.return_value
     engine_cls.return_value.execute.assert_called_once()
+
+
+def test_bounded_worker_options_reject_oversubscribed_rank(tmp_path):
+    """A YAML thread request must fit the actual Slurm task."""
+    from mdt.allocation import bounded_worker_options
+
+    info = detect_allocation(dict(SLURM_ENV, SLURM_CPUS_PER_TASK="2"))
+    cfg = {"cpus_per_task": 4, "worker_memory_limit": "1GiB", "worker_local_directory": str(tmp_path)}
+    with pytest.raises(ValueError, match="CPU budget"):
+        bounded_worker_options(info, cfg, affinity_cpus=2)
+
+
+def test_bounded_worker_options_use_rank_budget(tmp_path):
+    """The resulting worker options carry the configured memory and spill limits."""
+    from mdt.allocation import bounded_worker_options
+
+    info = detect_allocation(SLURM_ENV)
+    options = bounded_worker_options(
+        info, {"cpus_per_task": 2, "worker_memory_limit": "1GiB", "worker_local_directory": str(tmp_path)}, affinity_cpus=2
+    )
+    assert options == {"nthreads": 2, "memory_limit": 1073741824, "local_directory": str(tmp_path)}
+
+
+def test_bounded_run_does_not_repeat_preparation_transforms(tmp_path, monkeypatch):
+    """An offset already applied during prep must not run a second time."""
+    import xarray as xr
+
+    from mdt.dask_engine import DaskEngine, _task_call
+
+    config = _config(tmp_path)
+    config.config["execution"]["bounded_run"] = {"checkpoint_dir": str(tmp_path)}
+    config.config["execution"]["allocation"]["worker_memory_limit"] = "1GiB"
+    config.config["data"]["obs"]["kwargs"]["offset"] = {"temp": -273.15}
+    prepared = tmp_path / "prepared.zarr"
+    xr.Dataset({"temp": ("sample", [12.5])}).to_zarr(prepared, mode="w", zarr_format=2)
+    monkeypatch.setattr("mdt.prep.check_caches", lambda *_: None)
+    monkeypatch.setattr("mdt.prep.store_for_dataset", lambda *_: (str(prepared), "zarr"))
+
+    def run(_client, dag, _settings, _budget, _call):
+        func, kwargs = _task_call(dag.nodes["load_obs"], [], {}, dag)
+        return {"temp": func(**kwargs)["temp"].values.item()}
+
+    monkeypatch.setattr("mdt.windowed_pairing.execute_windowed", run)
+    assert DaskEngine(DAGBuilder(config).build(), config, client=object()).execute() == {"temp": 12.5}

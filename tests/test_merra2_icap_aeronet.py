@@ -75,8 +75,7 @@ def test_merra2_icap_aeronet_full_workflow(sample_data_files, mocker):
     assert "aod_550nm" in ds_obs.data_vars
 
     # 2. Pairing Tasks
-    # Mock Regridder only because esmpy is not available in the environment
-    # but keep the rest of the task logic intact.
+    # Mock resampling while testing the surrounding pairing and task logic.
     mock_regridder_obj = MagicMock()
 
     def mock_regridder_apply(ds):
@@ -92,18 +91,9 @@ def test_merra2_icap_aeronet_full_workflow(sample_data_files, mocker):
 
     mock_regridder_obj.side_effect = mock_regridder_apply
 
-    # Patch xregrid.Regridder
-    mocker.patch("xregrid.Regridder", return_value=mock_regridder_obj)
-
-    # Force has_xregrid to True in MONET to bypass the check
-    mocker.patch("monet.accessors.base.has_xregrid", True)
-    mocker.patch("monet.util.resample.has_xregrid", True)
-    import xregrid
-
-    mocker.patch("monet.util.resample.Regridder", xregrid.Regridder, create=True)
+    mocker.patch("monet.util.resample.resample", side_effect=lambda source, *_args, **_kwargs: mock_regridder_obj(source))
 
     # Call pair_data which now uses monet.util.combinetool.pair
-    # We use 'nearest' which would normally trigger xregrid
     pair_icap = pair_data("p_icap", "nearest", ds_icap, ds_obs, {"merge": True})
     pair_m2 = pair_data("p_m2", "nearest", ds_merra2, ds_obs, {"merge": True})
 
@@ -157,12 +147,7 @@ def test_merra2_vs_icap_bias_workflow(sample_data_files, mocker):
         return res
 
     mock_regridder_obj.side_effect = mock_regridder_apply
-    mocker.patch("xregrid.Regridder", return_value=mock_regridder_obj)
-    mocker.patch("monet.accessors.base.has_xregrid", True)
-    mocker.patch("monet.util.resample.has_xregrid", True)
-    import xregrid
-
-    mocker.patch("monet.util.resample.Regridder", xregrid.Regridder, create=True)
+    mocker.patch("monet.util.resample.resample", side_effect=lambda source, *_args, **_kwargs: mock_regridder_obj(source))
 
     # Use 'bilinear' or any method that triggers regridding
     pair_m2_icap = pair_data("p_m2_icap", "bilinear", ds_m2, ds_icap, {"merge": True})

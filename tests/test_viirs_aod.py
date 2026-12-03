@@ -2,18 +2,11 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
-import pytest
 import xarray as xr
 
 from mdt.tasks.data import load_data
 from mdt.tasks.pairing import pair_data
 from mdt.tasks.statistics import compute_statistics
-
-
-@pytest.fixture(autouse=True)
-def _mock_esmf_manager(mocker):
-    """Keep mock-data workflow tests independent of ESMF initialization."""
-    mocker.patch("mdt.tasks.pairing._ensure_esmf_manager")
 
 
 def test_viirs_icap_workflow(mocker):
@@ -54,12 +47,7 @@ def test_viirs_icap_workflow(mocker):
     # Pair (Model to Sat grid)
     mock_regridder_obj = MagicMock()
     mock_regridder_obj.side_effect = lambda ds: ds  # Identity mock
-    mocker.patch("xregrid.Regridder", return_value=mock_regridder_obj)
-    mocker.patch("monet.accessors.base.has_xregrid", True)
-    mocker.patch("monet.util.resample.has_xregrid", True)
-    import xregrid
-
-    mocker.patch("monet.util.resample.Regridder", xregrid.Regridder, create=True)
+    mocker.patch("monet.util.resample.resample", side_effect=lambda source, *_args, **_kwargs: mock_regridder_obj(source))
 
     # Use bilinear to trigger regridding
     paired = pair_data("viirs_paired", "bilinear", ds_mod, ds_sat, {"merge": True})

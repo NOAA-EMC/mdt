@@ -271,8 +271,7 @@ class PrefectEngine(Engine):
                                 _resolve_task_output(last_pair_future)
 
                             # Keep Monet pairing on the flow thread for local runs.
-                            # This avoids ESMF VM/thread initialization issues in Prefect workers
-                            # while preserving the same pairing implementation path.
+                            # Keep execution on the flow thread in serial mode.
                             pair_result = prefect_pair_data(
                                 name=node_data["name"],
                                 method=node_data["method"],

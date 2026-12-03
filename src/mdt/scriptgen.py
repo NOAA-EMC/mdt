@@ -119,6 +119,8 @@ def render_allocation_script(config: "ConfigParser", config_path: str) -> str:
     lines.append("")
     lines.extend(prologue)
     lines.append("")
+    if config.execution.get("bounded_run") is not None:
+        lines.extend(f"export {name}=1" for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"))
     lines.append(f"srun -n {nodes * ntasks_per_node} {python} -m mdt.allocation {abs_config}")
     lines.append("")
     return "\n".join(lines)

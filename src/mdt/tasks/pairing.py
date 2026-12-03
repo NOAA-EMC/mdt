@@ -1,5 +1,4 @@
 import logging
-import threading
 from typing import Any, Dict, Optional, Union, cast
 
 import numpy as np
@@ -12,21 +11,6 @@ from mdt.utils import to_xarray, update_history
 # or through `monet.util.interp_util` regridding.
 
 logger = logging.getLogger(__name__)
-_esmf_thread_state = threading.local()
-
-
-def _ensure_esmf_manager() -> None:
-    """Initialize ESMF manager in the current worker thread when available."""
-    if getattr(_esmf_thread_state, "manager_ready", False):
-        return
-
-    try:
-        import esmpy
-    except ImportError:
-        return
-
-    esmpy.Manager(debug=False)
-    _esmf_thread_state.manager_ready = True
 
 
 def _harmonize_spatial_coordinates(
@@ -212,6 +196,13 @@ def pair_data(
                 first = combined[var].isel({dim: 0}, drop=True)
                 if all(combined[var].isel({dim: i}, drop=True).identical(first) for i in range(1, combined.sizes[dim])):
                     combined[var] = first
+
+        def close_models() -> None:
+            for data in paired.values():
+                data.close()
+
+        if not materialize:
+            combined.set_close(close_models)
         return combined
 
     logger.info("Pairing data '%s' using method '%s'", name, method)
@@ -221,9 +212,8 @@ def pair_data(
 
     import monet
 
+    backend_close = None
     try:
-        _ensure_esmf_manager()
-
         # Drop UGRID 'mesh' variable if present — it causes MergeError in xr.merge
         # when monet tries to merge paired model data with observations.
         # This is a known incompatibility between UGRID-convention datasets and xarray.merge.
@@ -256,6 +246,7 @@ def pair_data(
         # Preserve xarray inputs through pairing to maintain Aero Protocol laziness.
         paired_data = monet.util.combinetool.pair(source_xr, target_data, method=method, **kwargs)
         paired_data = to_xarray(paired_data)
+        backend_close = getattr(paired_data, "_close", None)
         paired_data = _harmonize_spatial_coordinates(paired_data)
 
         if time_tolerance is not None:
@@ -289,13 +280,22 @@ def pair_data(
                 logger.info("Sorted paired xarray dataset by 'time' dimension.")
         if materialize:
             paired_data = _materialize_once(paired_data, name)
+            if backend_close is not None:
+                close, backend_close = backend_close, None
+                close()
+        elif backend_close is not None:
+            paired_data.set_close(backend_close)
         logger.info("Successfully paired data '%s'", name)
         return cast(Union[xr.Dataset, xr.DataArray], paired_data)
 
     except ImportError as e:
+        if backend_close is not None:
+            backend_close()
         logger.error("Required package for pairing not found: %s", e)
         raise
     except Exception as e:
+        if backend_close is not None:
+            backend_close()
         logger.error("Failed to pair data '%s': %s", name, e)
         raise
 

@@ -80,7 +80,6 @@ def test_prefect_forwards_mask_to_pairing(prefect_runtime, mocker, tmp_path, mod
     dag = pairing_dag(mask)
     dataset = xr.Dataset({"obs": ("x", [1.0, 2.0]), "mod": ("x", [2.0, 5.0])})
     mocker.patch("mdt.engine.load_data", return_value=dataset)
-    mocker.patch("mdt.tasks.pairing._ensure_esmf_manager")
     mocker.patch("monet.util.combinetool.pair", return_value=dataset)
     query_mask = mocker.patch("monet.util.mask.query_mask", side_effect=lambda data, name: data.assign(land=("x", ["North", "South"])))
     if mask:
@@ -172,7 +171,6 @@ def test_single_model_pairing_consumes_mdt_options(mocker):
     from mdt.tasks.pairing import pair_data
 
     data = xr.Dataset({"mod": ("x", [1.0])})
-    mocker.patch("mdt.tasks.pairing._ensure_esmf_manager")
     backend = mocker.patch("monet.util.combinetool.pair", return_value=data)
     kwargs = {"model_dim": "experiment", "interp_time": True}
     pair_data("single", "nearest", data, data, kwargs)
@@ -294,7 +292,6 @@ def test_multimodel_pairing_combines_results_and_collapses_shared_fields(mocker)
 
     first = xr.Dataset({"obs": ("x", [1.0]), "mod": ("x", [2.0])})
     second = xr.Dataset({"obs": ("x", [1.0]), "mod": ("x", [3.0])})
-    mocker.patch("mdt.tasks.pairing._ensure_esmf_manager")
     mocker.patch("monet.util.combinetool.pair", side_effect=[first, second])
     result = pair_data("eval", "nearest", {"a": first, "b": second}, first, {"model_dim": "experiment"})
     assert result.attrs["mdt_model_dim"] == "experiment"
@@ -311,7 +308,6 @@ def test_multimodel_pairing_skips_fields_without_model_dimension(mocker):
         {"mod": (("experiment", "x"), [[1.0], [2.0]]), "obs": ("x", [3.0])},
         coords={"experiment": ["a", "b"]},
     )
-    mocker.patch("mdt.tasks.pairing._ensure_esmf_manager")
     mocker.patch("monet.util.combinetool.pair", return_value=source)
     mocker.patch("mdt.tasks.pairing.combine_paired_data", return_value=combined)
 
@@ -380,7 +376,26 @@ def test_pair_data_accepts_time_tolerance_kwarg(mocker):
         {"obs": ("time", [1.0])},
         coords={"time": pd.to_datetime(["2026-05-01T00:10"])},
     )
-    mocker.patch("mdt.tasks.pairing._ensure_esmf_manager")
     fake_pair = mocker.patch("monet.util.combinetool.pair", return_value=target)
     pair_data("eval", "nearest", source, target, {"time_tolerance": "30min"})
     assert "time_tolerance" not in fake_pair.call_args.kwargs
+
+
+def test_lazy_pairing_preserves_backend_owner_through_xarray_transforms(mocker):
+    """Lazy outputs must keep the native regridding weights alive until closed."""
+    import pandas as pd
+
+    from mdt.tasks.pairing import pair_data
+
+    times = pd.to_datetime(["2026-05-02", "2026-05-01"])
+    source = xr.Dataset({"mod": ("time", [1.0, 2.0])}, coords={"time": times})
+    paired = source.chunk(time=1)
+    cleanup = mocker.Mock()
+    paired.set_close(cleanup)
+    mocker.patch("monet.util.combinetool.pair", return_value=paired)
+
+    result = pair_data("eval", "nearest", source, source, {"materialize": False})
+    assert result.time.values[0] < result.time.values[1]
+    cleanup.assert_not_called()
+    result.close()
+    cleanup.assert_called_once_with()

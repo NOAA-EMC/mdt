@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
 from dask.distributed import Client
+from dask.utils import parse_bytes
 from dask_jobqueue.slurm import SLURMRunner
 
 from mdt.config import load_config
@@ -97,6 +98,18 @@ def adapt_layout(info: AllocationInfo, requested_workers: int, cpus_per_task: in
     return {"n_workers": n_workers, "nthreads": cpus_per_task}
 
 
+def bounded_worker_options(info: AllocationInfo, config: Mapping[str, Any], affinity_cpus: int | None = None) -> Dict[str, Any]:
+    """Translate an explicit bounded-run budget into worker options."""
+    granted = min(info.cpus_per_task, affinity_cpus) if affinity_cpus is not None else info.cpus_per_task
+    threads = int(config.get("cpus_per_task", granted))
+    if not 0 < threads <= granted:
+        raise ValueError(f"Requested {threads} worker threads exceed the Slurm CPU budget of {granted}.")
+    memory = parse_bytes(config["worker_memory_limit"])
+    if memory <= 0:
+        raise ValueError("execution.allocation.worker_memory_limit must be a positive byte size.")
+    return {"nthreads": threads, "memory_limit": memory, "local_directory": config["worker_local_directory"]}
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     """SLURMRunner entry: all ranks bootstrap; the client rank runs the DAG."""
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -118,6 +131,13 @@ def main(argv: Optional[List[str]] = None) -> None:
     layout = adapt_layout(info, info.n_workers, cpus_per_task)
 
     worker_options: Dict[str, Any] = {"nthreads": layout["nthreads"]}
+    bounded = exec_cfg.get("bounded_run") is not None
+    if bounded:
+        affinity = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
+        from mdt.bounded_run import WORKER_SLOT
+
+        worker_options = bounded_worker_options(info, allocation_cfg, affinity)
+        worker_options["resources"] = {WORKER_SLOT: 1}
     if interface:
         worker_options["interface"] = interface
     scheduler_options: Dict[str, Any] = {}
@@ -133,9 +153,14 @@ def main(argv: Optional[List[str]] = None) -> None:
     )
 
     # Client rank: execute the analysis DAG on the runner's cluster.
-    client = Client(runner.scheduler_address)
+    client = None
     exit_code = 0
     try:
+        timeout = float(exec_cfg.get("worker_wait_timeout", 600))
+        client = Client(runner.scheduler_address, timeout=timeout) if bounded else Client(runner.scheduler_address)
+        if bounded:
+            client.wait_for_workers(info.n_workers, timeout=timeout)
+            logger.info("Allocation ready: %d workers with options %s", info.n_workers, worker_options)
         dag = DAGBuilder(config).build()
         check_caches(config, dag)
         engine = DaskEngine(dag, config, client=client)
@@ -145,19 +170,26 @@ def main(argv: Optional[List[str]] = None) -> None:
         logger.error("Allocation workflow failed: %s", exc)
         exit_code = 1
     finally:
-        client.close()
         try:
-            runner.close()
-        except Exception as exc:  # pragma: no cover - best-effort shutdown
-            logger.warning("Runner shutdown issue: %s", exc)
-        scheduler_file = getattr(runner, "scheduler_file", None)
-        if isinstance(scheduler_file, (str, os.PathLike)):
-            try:
-                Path(scheduler_file).unlink()
-            except OSError:
-                pass
+            if client is not None:
+                client.close()
+        finally:
+            _close_runner(runner)
     if exit_code:
         raise SystemExit(exit_code)
+
+
+def _close_runner(runner: SLURMRunner) -> None:
+    try:
+        runner.close()
+    except Exception as exc:  # pragma: no cover - best-effort shutdown
+        logger.warning("Runner shutdown issue: %s", exc)
+    scheduler_file = getattr(runner, "scheduler_file", None)
+    if isinstance(scheduler_file, (str, os.PathLike)):
+        try:
+            Path(scheduler_file).unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Could not remove scheduler file %s", scheduler_file)
 
 
 if __name__ == "__main__":

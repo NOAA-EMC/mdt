@@ -25,12 +25,6 @@ def local_grib_file(tmp_path):
     return path
 
 
-@pytest.fixture(autouse=True)
-def _mock_esmf_manager(mocker):
-    """Keep unit tests independent of process-global ESMF initialization."""
-    mocker.patch("mdt.tasks.pairing._ensure_esmf_manager")
-
-
 def test_load_data_provenance(mocker):
     """Test load_data and ensure it adds provenance metadata."""
     # Create dummy dataset
@@ -263,9 +257,6 @@ def test_pair_data_double_check(mocker):
     # Setup mock data (Dask)
     ds_lazy = ds_eager.chunk({"lat": 5, "lon": 5})
 
-    # Force has_xregrid to True and mock monet.pair to avoid esmpy dependency
-    mocker.patch("monet.accessors.base.has_xregrid", True)
-    mocker.patch("monet.util.resample.has_xregrid", True)
     mocker.patch("monet.util.combinetool.pair", side_effect=lambda src, tgt, **kwargs: src)
 
     # Eager run
@@ -382,9 +373,6 @@ def test_pair_data_time_sorting(mocker):
     src = xr.Dataset({"UGRD": (("time"), [1, 2, 3])}, coords={"time": times})
     tgt = xr.Dataset({"ws": (("time"), [1, 2, 3])}, coords={"time": times})
 
-    # Force has_xregrid to True and mock monet.pair to avoid esmpy dependency
-    mocker.patch("monet.accessors.base.has_xregrid", True)
-    mocker.patch("monet.util.resample.has_xregrid", True)
     mocker.patch("monet.util.combinetool.pair", return_value=paired_unsorted)
 
     # Call pair_data
@@ -405,9 +393,6 @@ def test_pair_data_preserves_point_observation_times(mocker):
     # Setup dummy source dataset (gridded)
     src = xr.Dataset({"UGRD": (("y", "x"), [[1]])}, coords={"y": [0], "x": [0]})
 
-    # Force has_xregrid to True and mock monet.pair to avoid esmpy dependency
-    mocker.patch("monet.accessors.base.has_xregrid", True)
-    mocker.patch("monet.util.resample.has_xregrid", True)
     mocker.patch("monet.util.combinetool.pair", return_value=point_ds)
 
     # Call pair_data
