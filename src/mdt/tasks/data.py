@@ -952,11 +952,10 @@ def load_data(
                     saved_containers = icechunk.Repository.open(storage).config.virtual_chunk_containers or {}
                     for container in saved_containers.values():
                         config.set_virtual_chunk_container(container)
-                    authorize: dict[str, Any] = dict.fromkeys(set(prefixes) | set(saved_containers))
                     repo = icechunk.Repository.open(
                         storage,
                         config=config,
-                        authorize_virtual_chunk_access=authorize,
+                        authorize_virtual_chunk_access=dict.fromkeys(set(prefixes) | set(saved_containers)),
                     )
                     session = repo.readonly_session(branch="main")
                     ds_check = xr.open_zarr(session.store, consolidated=False)
