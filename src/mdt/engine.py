@@ -1,16 +1,12 @@
 """Prefect execution engine and task wrappers for MDT."""
 
-import copy
 import logging
-import re
-import subprocess
 from typing import TYPE_CHECKING, Any, Dict, List, cast
-from urllib.parse import urlparse
 
 import networkx as nx
 
+from mdt.dask_runtime import DaskClusterManager, resolve_task_resource
 from mdt.engine_registry import Engine
-from mdt.hpc import HPCProfileFactory
 from mdt.tasks.data import load_data, save_data
 from mdt.tasks.pairing import combine_paired_data, pair_data
 from mdt.tasks.plotting import generate_plot
@@ -130,34 +126,16 @@ class PrefectEngine(Engine):
     def __init__(self, dag: nx.DiGraph, config: "ConfigParser"):
         self.dag = dag
         self.config = config
-        self.clusters: Dict[str, Any] = {}
+        self._manager = DaskClusterManager(config)
+        # Shared state with the cluster manager so introspection keeps working.
+        self.clusters: Dict[str, Any] = self._manager.clusters
         self._primary_cluster: Any = None
-        self._submitted_jobs: List[tuple[str, str]] = []
+        self._submitted_jobs: List[tuple[str, str]] = self._manager._submitted_jobs
 
     def close(self) -> None:
         """Close all Dask clusters owned by this engine."""
-        resources = [self._primary_cluster]
-        for resource in self.clusters.values():
-            resources.extend(resource if isinstance(resource, (list, tuple)) else [resource])
-        seen: set[int] = set()
-        for resource in resources:
-            if resource is None or id(resource) in seen:
-                continue
-            seen.add(id(resource))
-            close = getattr(resource, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception as exc:
-                    logger.warning("Failed to close Dask resource %s: %s", type(resource).__name__, exc)
-        for cancel_cmd, job_id in reversed(self._submitted_jobs):
-            try:
-                subprocess.run([cancel_cmd, job_id], check=True, capture_output=True, text=True)  # noqa: S603
-            except Exception as exc:
-                logger.warning("Failed to cancel submitted worker job %s: %s", job_id, exc)
-        self._submitted_jobs.clear()
+        self._manager.close()
         self._primary_cluster = None
-        self.clusters.clear()
 
     def _setup_dask_clusters(self) -> Any:
         """
@@ -166,149 +144,13 @@ class PrefectEngine(Engine):
         It starts a primary LocalCluster (scheduler) and then scales HPC clusters
         which connect their workers back to this primary scheduler.
         Each HPC cluster's workers are tagged with the cluster name using `resources`.
+
+        The topology logic is shared with the plain-Dask engine via
+        :class:`mdt.dask_runtime.DaskClusterManager`.
         """
-        exec_cfg = self.config.execution
-        clusters_cfg = exec_cfg.get("clusters", {})
-
-        # If there's only one cluster and it's local, keep it simple
-        import dask.distributed
-
-        if len(clusters_cfg) == 1 and next(iter(clusters_cfg.values())).get("mode", "local") == "local":
-            logger.info("Setting up a single local Dask cluster.")
-            cluster_name = next(iter(clusters_cfg.keys()))
-            cluster_cfg = next(iter(clusters_cfg.values()))
-            workers = cluster_cfg.get("workers", 1)
-            memory_limit = cluster_cfg.get("memory_limit", "auto")
-            # Assign the requested numeric resource to the local workers to prevent hanging
-            cluster = dask.distributed.LocalCluster(
-                n_workers=workers,
-                resources={cluster_name.upper(): 1},
-                memory_limit=memory_limit,
-            )
-            self._primary_cluster = cluster
-            return cluster
-
-        # Local service/compute clusters share one workstation. Expose each logical
-        # resource on its workers so annotated tasks cannot wait for a nonexistent tag.
-        if clusters_cfg and all(cfg.get("mode", "local") == "local" for cfg in clusters_cfg.values()):
-            cluster = dask.distributed.LocalCluster(n_workers=0, host="127.0.0.1")
-            self._primary_cluster = cluster
-            scheduler = urlparse(cluster.scheduler_address)
-            for cluster_name, cfg in clusters_cfg.items():
-                workers = int(cfg.get("workers", 1))
-                self.clusters[cluster_name] = [
-                    dask.distributed.Worker(
-                        scheduler.hostname,
-                        scheduler.port,
-                        nthreads=int(cfg.get("threads_per_worker", 1)),
-                        resources={cluster_name.upper(): 1},
-                        memory_limit=cfg.get("memory_limit", "auto"),
-                    )
-                    for _ in range(workers)
-                ]
-            return cluster
-
-        # Multi-cluster or HPC mode:
-        # Create a central scheduler on the node where MDT is executed.
-        logger.info("Setting up central Dask Scheduler.")
-        primary_cluster = dask.distributed.LocalCluster(
-            n_workers=0,  # The local cluster is just the scheduler
-            host="0.0.0.0",  # noqa: S104 — Allow external connections
-        )
-        self._primary_cluster = primary_cluster
-        scheduler_address = primary_cluster.scheduler_address
-
-        for cluster_name, cfg in clusters_cfg.items():
-            mode = cfg.get("mode", "local")
-            workers = cfg.get("workers", 1)
-            kwargs = copy.deepcopy(cfg.get("cluster_kwargs", {}))
-
-            # Let the HPCProfileFactory know the logical name of this cluster (e.g. 'service')
-            # so it can choose appropriate partitions.
-            kwargs["cluster_name"] = cluster_name
-
-            # Assign resource annotations so Dask knows which workers belong to which cluster.
-            res_name = cluster_name.upper()
-
-            if mode == "local":
-                logger.info("Starting %s tagged local Dask worker(s) for '%s'", workers, cluster_name)
-                scheduler = urlparse(scheduler_address)
-                local_workers = []
-                for _ in range(int(workers)):
-                    local_workers.append(
-                        dask.distributed.Worker(
-                            scheduler.hostname,
-                            scheduler.port,
-                            nthreads=int(cfg.get("threads_per_worker", 1)),
-                            resources={res_name: 1},
-                            memory_limit=cfg.get("memory_limit", "auto"),
-                        )
-                    )
-                self.clusters[cluster_name] = local_workers
-            else:
-                logger.info(f"Setting up HPC cluster '{cluster_name}' (mode: {mode}) connecting to {scheduler_address}")
-
-                # To support multiple disparate HPC clusters sharing a single DAG and scheduler,
-                # we bypass `dask-jobqueue`'s automatic localized scheduler creation to avoid
-                # port conflicts ("Address already in use"). We construct an isolated jobqueue
-                # object on a random port, extract its generated batch script template, inject
-                # our central scheduler address, and manually submit the job script.
-
-                # Tag the workers with this cluster's name as a numeric resource
-                if "env_extra" not in kwargs:
-                    kwargs["env_extra"] = []
-                kwargs["env_extra"].append(f"export DASK_DISTRIBUTED__WORKER__RESOURCES__{res_name}=1")
-
-                # Force the dummy scheduler to a random port to avoid conflicts
-                kwargs["scheduler_options"] = {"port": 0}
-
-                # Create the JobQueue object representing this specific profile/queue
-                hpc_cluster = HPCProfileFactory.create_cluster(mode, **kwargs)
-                self.clusters[cluster_name] = hpc_cluster
-
-                # Retrieve the underlying job script formatted for the specific batch system
-                hpc_job_script = hpc_cluster.job_script()
-
-                # Dask job scripts contain a variable representing the scheduler it connects to.
-                # E.g., `dask-worker tcp://127.0.0.1:8786 ...`
-                # We replace this dummy scheduler address with our central primary scheduler address.
-                dummy_address = hpc_cluster.scheduler_address
-                hpc_job_script = hpc_job_script.replace(dummy_address, scheduler_address)
-
-                # Determine the submission command based on the mode (slurm -> sbatch, pbs -> qsub)
-                submit_cmd = "sbatch" if "slurm" in mode or mode in ["hera", "jet", "orion", "hercules", "gaea", "ursa"] else "qsub"
-                cancel_cmd = "scancel" if submit_cmd == "sbatch" else "qdel"
-                if mode == "lsf":
-                    submit_cmd = "bsub"
-                    cancel_cmd = "bkill"
-                submit_args = [submit_cmd, "--parsable"] if submit_cmd == "sbatch" else [submit_cmd]
-
-                # Manually submit the modified script for the requested number of workers
-                logger.info(f"Submitting {workers} {submit_cmd} jobs to '{cluster_name}' queue.")
-                for _ in range(workers):
-                    try:
-                        completed = subprocess.run(  # noqa: S603
-                            submit_args, input=hpc_job_script, check=True, capture_output=True, text=True
-                        )
-                        self._submitted_jobs.append((cancel_cmd, self._parse_job_id(submit_cmd, completed.stdout or "")))
-                    except Exception as exc:
-                        logger.error("Failed to submit HPC worker job for cluster %s: %s", cluster_name, exc)
-                        self.close()
-                        raise RuntimeError(f"Failed to submit HPC worker job for cluster '{cluster_name}': {exc}") from exc
-
-        return primary_cluster
-
-    @staticmethod
-    def _parse_job_id(submit_cmd: str, output: str) -> str:
-        """Extract a scheduler job identifier from the submission response."""
-        if submit_cmd == "bsub":
-            match = re.search(r"Job\s+<(\d+)>", output)
-            job_id = match.group(1) if match else ""
-        else:
-            job_id = output.strip().split()[0].split(";")[0] if output.strip() else ""
-        if not job_id:
-            raise RuntimeError(f"Could not parse {submit_cmd} job identifier from response: {output!r}")
-        return job_id
+        cluster = self._manager.setup_dask_clusters()
+        self._primary_cluster = self._manager._primary_cluster
+        return cluster
 
     def execute(self) -> Dict[str, Any]:
         """Run the flow and close resources even when setup or tasks fail."""
@@ -370,14 +212,14 @@ class PrefectEngine(Engine):
             for node_id in nx.topological_sort(dag):
                 node_data = dag.nodes[node_id]
                 task_type = node_data["task_type"]
-                target_cluster = node_data.get("cluster")
 
                 # Retrieve the inputs from the dependencies that have already run
                 predecessors = list(dag.predecessors(node_id))
 
-                # We will use Prefect's `.with_options` to inject standard Dask resources.
-                # If target_cluster is None, default to "COMPUTE"
-                res_key = target_cluster.upper() if target_cluster else "COMPUTE"
+                # Route via shared policy: retrieval loads -> service cluster,
+                # cached loads -> execution.cache_cluster when configured,
+                # everything else -> the node's cluster (default compute).
+                res_key = resolve_task_resource(node_data, exec_cfg)
                 logger.debug(f"Routing task '{node_id}' to cluster resource: {res_key}")
 
                 # Route the task to the specific worker pool via Dask Resource Annotation
@@ -429,8 +271,7 @@ class PrefectEngine(Engine):
                                 _resolve_task_output(last_pair_future)
 
                             # Keep Monet pairing on the flow thread for local runs.
-                            # This avoids ESMF VM/thread initialization issues in Prefect workers
-                            # while preserving the same pairing implementation path.
+                            # Keep execution on the flow thread in serial mode.
                             pair_result = prefect_pair_data(
                                 name=node_data["name"],
                                 method=node_data["method"],

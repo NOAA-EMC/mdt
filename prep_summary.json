@@ -1,0 +1,17 @@
+[
+  {
+    "dataset": "aeronet_obs",
+    "status": "cached",
+    "store_path": "./zarr_stores/aeronet_obs_prep.zarr"
+  },
+  {
+    "dataset": "gcafs_model",
+    "status": "cached",
+    "store_path": "./zarr_stores/gcafs_aerosol_icechunk"
+  },
+  {
+    "dataset": "gefs_model",
+    "status": "cached",
+    "store_path": "./zarr_stores/gefs_model_prep.zarr"
+  }
+]

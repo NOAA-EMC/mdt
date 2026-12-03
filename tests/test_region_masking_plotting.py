@@ -422,6 +422,32 @@ class TestRegionVariableDetection:
         var = _find_region_variable(dataset_with_regions)
         assert var == "land"
 
+    def test_preferred_name_wins_over_larger_label_array(self):
+        """The configured mask variable wins even when another label is bigger.
+
+        GHCNh carries a ``mesh`` character field on the station grid, so
+        guessing by size picked the wrong column and grouped by mesh instead of
+        by AR6 region.
+        """
+        import xarray as xr
+
+        ds = xr.Dataset(
+            {
+                "ipcc_ar6": ("node", ["WNA", "MED"]),
+                "mesh": ("node", ["AB", "CD"]),
+            }
+        )
+        assert _find_region_variable(ds, "ipcc_ar6") == "ipcc_ar6"
+        # Without the hint the tie falls back to size-based selection.
+        assert _find_region_variable(ds) in {"ipcc_ar6", "mesh"}
+
+    def test_preferred_name_absent_falls_back(self):
+        """An unknown hint does not raise; detection falls back to scanning."""
+        import xarray as xr
+
+        ds = xr.Dataset({"ipcc_ar6": ("node", ["WNA", "MED"])})
+        assert _find_region_variable(ds, "not_a_mask") == "ipcc_ar6"
+
     def test_regions_specified_but_no_region_var_raises(self, mocker, dataset_no_region_var):
         """When regions are specified but dataset has no region var, ValueError is raised."""
         with pytest.raises(ValueError, match="No region label variable found"):

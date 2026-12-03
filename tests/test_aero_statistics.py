@@ -33,9 +33,15 @@ def test_compute_statistics_aero_protocol_double_check(mocker):
     def mock_rmse(obs, mod, **kwargs):
         return ((mod - obs) ** 2).mean() ** 0.5
 
-    # Mock the discovery of the metric
+    # Mock the discovery of the metric. Stub the monet_stats module itself —
+    # never patch importlib.import_module globally: that breaks every later
+    # lazy import in the session (monetio readers, tornado) and leaks far
+    # beyond this test.
+    import sys
+    import types
+
     mocker.patch("mdt.tasks.statistics._find_metric", return_value=mock_rmse)
-    mocker.patch("importlib.import_module")  # Mock import of monet_stats
+    mocker.patch.dict(sys.modules, {"monet_stats": types.ModuleType("monet_stats")})
 
     # 4. Execute Eager (NumPy)
     metrics = ["RMSE"]

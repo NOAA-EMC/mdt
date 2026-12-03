@@ -161,3 +161,40 @@ def test_spatial_bias_scatter_cbar_label_sent_to_constructor(mocker):
     plot_obj = DummySpatialBiasScatter.instances[0]
     assert plot_obj.constructor_kwargs.get("cbar_label") == "AOD Bias (Model - Obs)"
     assert "cbar_label" not in (plot_obj.plot_kwargs or {})
+
+
+def test_scatter_aligns_obs_model_nan_patterns(mocker):
+    """Scatter masks obs/model to jointly-finite pairs (radiation/humidity gaps).
+
+    Regression: differing NaN patterns made the plot backend raise
+    "x and y must be the same size". After alignment both arrays share NaNs.
+    """
+
+    class DummyScatter:
+        instances: ClassVar[list] = []
+
+        def __init__(self, data, **kwargs):
+            self.data = data
+            DummyScatter.instances.append(self)
+
+        def plot(self, **kwargs):
+            return None
+
+        def save(self, *a, **k):
+            return None
+
+        def close(self):
+            return None
+
+    mocker.patch("mdt.tasks.plotting._find_plot_class", return_value=DummyScatter)
+    ds = xr.Dataset(
+        {"ghi": ("time", [100.0, np.nan, 300.0, 400.0]), "DSWRF": ("time", [110.0, 210.0, np.nan, 410.0])},
+        coords={"time": [0, 1, 2, 3]},
+    )
+    generate_plot("sw", "scatter", ds, {"var1": "ghi", "var2": "DSWRF", "savename": "sw.png"}, track="A")
+    out = DummyScatter.instances[0].data
+    a = np.asarray(out["ghi"].values)
+    b = np.asarray(out["DSWRF"].values)
+    # Jointly-finite mask: only indices 0 and 3 survive in both.
+    np.testing.assert_array_equal(np.isfinite(a), np.isfinite(b))
+    assert np.isfinite(a).sum() == 2

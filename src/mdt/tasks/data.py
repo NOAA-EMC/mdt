@@ -1,8 +1,10 @@
+import json
 import logging
+import operator
 import os
 import threading
 from collections.abc import Hashable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator
 
@@ -34,6 +36,57 @@ def _icechunk_retry_environment(max_attempts: int) -> Iterator[None]:
 def _is_unsupported_keyword_type_error(error: TypeError) -> bool:
     message = str(error).lower()
     return "unexpected keyword argument" in message or "takes no keyword arguments" in message
+
+
+def _load_generic_gridded(name: str, kwargs: Dict[str, Any]) -> xr.Dataset:
+    """Generic gridded NetCDF ingestion with validation (FR-024).
+
+    For sources without a native reader (CERES-class radiation): open
+    user-provided files with xarray, then validate that a time coordinate,
+    spatial coordinates, and at least one requested radiation variable are
+    present. Missing items are named in the error — never a silent empty
+    evaluation.
+    """
+    files = kwargs.get("files")
+    if not files:
+        from mdt.families import CERES_GAP_MESSAGE
+
+        raise ValueError(f"Dataset '{name}': {CERES_GAP_MESSAGE}")
+    patterns = [files] if isinstance(files, (str, os.PathLike)) else list(files)
+    expanded: list[str] = []
+    for item in patterns:
+        p = Path(item).expanduser()
+        matches = sorted(str(m) for m in Path(p.anchor or ".").glob(str(p.relative_to(p.anchor) if p.is_absolute() else p)))
+        expanded.extend(matches if matches else ([str(p)] if p.is_file() else []))
+    expanded = sorted(dict.fromkeys(expanded))
+    if not expanded:
+        raise FileNotFoundError(f"Dataset '{name}': no files found matching {files!r}.")
+
+    open_kwargs = {k: v for k, v in kwargs.items() if k in {"engine", "chunks", "combine", "concat_dim", "decode_times", "parallel"}}
+    if len(expanded) == 1:
+        ds = xr.open_dataset(expanded[0], **{k: v for k, v in open_kwargs.items() if k not in {"combine", "concat_dim", "parallel"}})
+    else:
+        ds = xr.open_mfdataset(expanded, combine=open_kwargs.pop("combine", "by_coords"), **open_kwargs)
+
+    missing: list[str] = []
+    if "time" not in ds.coords and "time" not in ds.dims:
+        missing.append("time coordinate")
+    if not any(c in ds.coords for c in ("lat", "latitude", "y")) or not any(c in ds.coords for c in ("lon", "longitude", "x")):
+        missing.append("spatial coordinates (lat/lon)")
+    variables = kwargs.get("variables")
+    if variables:
+        wanted = [variables] if isinstance(variables, str) else list(variables)
+        absent = [v for v in wanted if v not in ds.data_vars]
+        if absent:
+            missing.append(f"requested radiation variable(s) {absent}")
+    elif not ds.data_vars:
+        missing.append("any data variables")
+    if missing:
+        available = sorted(ds.data_vars, key=str)[:12]
+        ds.close()
+        raise ValueError(f"Dataset '{name}': generic gridded file(s) missing {', '.join(missing)}. Available variables: {available}")
+    logger.info("Generic gridded load '%s': %d file(s), vars=%s", name, len(expanded), list(ds.data_vars)[:8])
+    return ds
 
 
 def _expand_local_grib_files(kwargs: Dict[str, Any], dataset_type: str, name: str) -> Dict[str, Any]:
@@ -74,8 +127,66 @@ def _expand_local_grib_files(kwargs: Dict[str, Any], dataset_type: str, name: st
 
     result = dict(kwargs)
     result["files"] = files
+    if len(files) > 1 and result.get("preprocess") is None:
+        # Per-file GRIB scans expose forecast times as scalar coordinates.
+        # Give each file a canonical time dimension coordinate before the
+        # driver concatenates them, otherwise the per-sample times collapse
+        # to the first file's value (coords="minimal") and `time` is left
+        # without an index. User-supplied preprocess hooks stay untouched.
+        result["preprocess"] = _grib_forecast_time_preprocess
     logger.info("Resolved %d local GRIB input file(s) for '%s'.", len(files), name)
     return result
+
+
+def _grib_forecast_time_preprocess(ds: xr.Dataset) -> xr.Dataset:
+    """Promote scalar CF forecast-time coordinates before multi-file concatenation.
+
+    GRIB messages read through grib2io carry ``refDate`` / ``leadTime`` /
+    ``validDate`` as scalar coordinates. Concatenating per-file datasets along
+    ``time`` with ``coords="minimal"`` keeps only the first file's scalar value,
+    losing every other sample's valid time. Attaching the forecast coordinates
+    to a singleton ``time`` dimension here lets the driver's nested concat build
+    a real time index. Dimension coordinates survive concatenation even though
+    non-index coordinate attrs do not.
+    """
+    if "time" in ds.dims:
+        return ds
+    roles = {
+        "time": "valid_time",
+        "forecast_reference_time": "forecast_reference_time",
+        "forecast_period": "lead_time",
+    }
+    updates: dict[str, tuple[str, np.ndarray]] = {}
+    attrs: dict[str, dict] = {}
+    for _coord_name, variable in ds.coords.items():
+        canonical = roles.get(variable.attrs.get("standard_name"))
+        if canonical is None or variable.ndim != 0 or variable.dtype.kind not in ("M", "m"):
+            continue
+        updates[canonical] = ("time", np.atleast_1d(variable.values))
+        attrs[canonical] = dict(variable.attrs)
+    if not updates:
+        return ds
+    # A pre-existing scalar `time` coordinate (e.g. a reader's reference time)
+    # would conflict with the new time dimension coordinate; the CF-described
+    # forecast coordinates promoted above carry the same information.
+    if "time" in ds.coords and ds["time"].ndim == 0:
+        ds = ds.drop_vars("time")
+    # Index coordinates survive concatenation (non-index coordinate attrs do
+    # not), so give the new sample axis a real datetime index. Without a
+    # CF-described valid time, fall back to the reference time when present.
+    # The index must be assigned atomically with the other coordinates: a
+    # separate assign_coords would align against the dataset's default index.
+    if "valid_time" in updates:
+        time_values = updates["valid_time"][1]
+    elif "forecast_reference_time" in updates:
+        time_values = updates["forecast_reference_time"][1]
+    else:
+        return ds
+    updates["time"] = pd.Index(time_values, name="time")
+    ds = ds.assign_coords(updates)
+    for canonical, coord_attrs in attrs.items():
+        ds[canonical].attrs.update(coord_attrs)
+    return ds
 
 
 def _unsupported_option_name(error: BaseException) -> str | None:
@@ -210,6 +321,13 @@ def _time_role(ds: xr.Dataset, configured: Any, standard_name: str, exclude: set
     """Resolve one time coordinate from explicit policy or CF metadata."""
     candidates = [configured] if isinstance(configured, str) else list(configured or [])
     candidates.extend(name for name, var in ds.variables.items() if var.attrs.get("standard_name") == standard_name)
+    # An existing canonical coordinate wins over alias discovery: it avoids
+    # rename collisions and prevents a stale scalar alias (e.g. a GRIB file's
+    # validDate collapsed by multi-file concatenation) from shadowing the
+    # per-sample canonical coordinate built during preprocessing.
+    canonical = {"time": "valid_time", "forecast_reference_time": "forecast_reference_time", "forecast_period": "lead_time"}.get(standard_name)
+    if canonical and canonical in ds.variables:
+        candidates.insert(0, canonical)
     incompatible = {
         "time": {"forecast_reference_time", "forecast_period"},
         "forecast_reference_time": {"time", "forecast_period"},
@@ -242,6 +360,129 @@ def _time_delta(step: xr.DataArray) -> xr.DataArray:
     return xr.DataArray(values, dims=step.dims, coords=step.coords)
 
 
+def _annotate_netcdf_forecast(ds: xr.Dataset, path: Path, reference: np.datetime64, policy: dict[str, Any]) -> xr.Dataset:
+    """Attach one initialization to the decoded valid times in a file."""
+    valid_name = _time_role(ds, policy.get("valid_time"), "time") or "time"
+    valid = ds.get(valid_name)
+    if (
+        valid is None
+        or valid.dtype.kind != "M"
+        or valid.ndim > 1
+        or not valid.size
+        or valid.attrs.get("standard_name") in {"forecast_reference_time", "forecast_period"}
+    ):
+        raise ValueError(f"NetCDF file '{path}' requires a scalar or one-dimensional CF-decoded valid time for forecast_manifest.")
+    times = np.atleast_1d(valid.values)
+    if np.isnat(times).any():
+        raise ValueError(f"NetCDF file '{path}' has missing valid times.")
+    leads = times - reference
+    if (leads < np.timedelta64(0, "s")).any():
+        raise ValueError(f"NetCDF file '{path}' contains a valid time before its forecast initialization.")
+
+    references = np.full(times.shape, reference)
+    roles = (
+        ("forecast_reference_time", "forecast_reference_time", {"reference_time"}, references),
+        ("lead_time", "forecast_period", {"forecast_period"}, leads),
+    )
+    for canonical, standard_name, aliases, expected in roles:
+        configured = policy.get(canonical) or []
+        aliases.update([configured] if isinstance(configured, str) else configured)
+        aliases.add(canonical)
+        for variable, value in ds.variables.items():
+            if variable not in aliases and value.attrs.get("standard_name") != standard_name:
+                continue
+            try:
+                actual = _time_delta(ds[variable]).values if canonical == "lead_time" else value.values
+                matches = value.dims in ((), valid.dims) and bool(np.all(actual == expected))
+            except (TypeError, ValueError):
+                matches = False
+            if not matches:
+                raise ValueError(f"NetCDF file '{path}' has forecast metadata conflicting with forecast_manifest in '{variable}'.")
+
+    attrs = dict(valid.attrs)
+    if not valid.dims and "time" not in ds.dims:
+        if valid_name == "time":
+            ds = ds.drop_vars("time")
+        ds = ds.expand_dims(time=times)
+    elif valid.dims and valid.dims != ("time",):
+        if "time" in ds.dims:
+            raise ValueError(f"NetCDF file '{path}' has an ambiguous valid-time dimension.")
+        ds = ds.rename_dims({valid.dims[0]: "time"})
+    if ds.sizes.get("time") != len(times):
+        raise ValueError(f"NetCDF file '{path}' has an ambiguous valid-time dimension.")
+
+    # Replace equivalent source aliases with one canonical representation so
+    # scalar aliases cannot conflict when neighboring cycles are concatenated.
+    redundant = {
+        variable
+        for canonical, standard_name, aliases, _ in roles
+        for variable, value in ds.variables.items()
+        if variable != canonical and (variable in aliases or value.attrs.get("standard_name") == standard_name)
+    }
+    ds = ds.drop_vars(redundant)
+    return ds.assign_coords(
+        time=("time", times, attrs),
+        valid_time=("time", times, {**attrs, "standard_name": "time"}),
+        forecast_reference_time=("time", references, {"standard_name": "forecast_reference_time"}),
+        lead_time=("time", leads, {"standard_name": "forecast_period"}),
+    )
+
+
+def _load_netcdf_forecast(name: str, kwargs: dict[str, Any], policy: dict[str, Any]) -> xr.Dataset:
+    """Read a workflow's local CF NetCDF inputs and concatenate forecast samples."""
+    manifest = Path(kwargs["forecast_manifest"]).expanduser().absolute()
+    try:
+        entries = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Dataset '{name}': cannot read forecast_manifest '{manifest}': {exc}") from exc
+    if not isinstance(entries, dict):
+        raise ValueError(f"Dataset '{name}': forecast_manifest must map local file paths to forecast metadata.")
+
+    references: dict[Path, np.datetime64] = {}
+    for filename, metadata in entries.items():
+        path = (manifest.parent / Path(filename).expanduser()).resolve()
+        raw_reference = metadata.get("forecast_reference_time") if isinstance(metadata, dict) else None
+        try:
+            timestamp = pd.Timestamp(raw_reference) if isinstance(raw_reference, str) else pd.NaT
+            if pd.isna(timestamp) or timestamp.tzinfo is None or timestamp.utcoffset() != pd.Timedelta(0):
+                raise ValueError("expected UTC timezone")
+            reference = timestamp.tz_localize(None).to_datetime64()
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Dataset '{name}': forecast_manifest entry '{filename}' requires a UTC forecast_reference_time.") from exc
+        if path in references and references[path] != reference:
+            raise ValueError(f"Dataset '{name}': forecast_manifest has conflicting entries for '{path}'.")
+        references[path] = reference
+
+    files = kwargs.get("files")
+    if not files:
+        raise ValueError(f"Dataset '{name}': forecast_manifest requires local NetCDF paths in 'files'.")
+    patterns = [files] if isinstance(files, (str, os.PathLike)) else files
+    paths: set[Path] = set()
+    for pattern in patterns:
+        pattern_path = Path(pattern).expanduser()
+        root = Path(pattern_path.anchor or ".")
+        relative = pattern_path.relative_to(root) if pattern_path.is_absolute() else pattern_path
+        matches = {path.resolve() for path in root.glob(str(relative)) if path.is_file()}
+        if not matches:
+            raise FileNotFoundError(f"Dataset '{name}': forecast_manifest found no local NetCDF files matching {pattern!r}.")
+        paths.update(matches)
+    missing = sorted(paths - references.keys())
+    if missing:
+        raise ValueError(f"Dataset '{name}': forecast_manifest '{manifest}' has no entry for '{missing[0]}'.")
+
+    open_kwargs = {key: kwargs[key] for key in ("engine", "chunks") if key in kwargs}
+    if open_kwargs.get("chunks") is None:
+        open_kwargs["chunks"] = {}
+    with ExitStack() as stack:
+        datasets = []
+        for path in sorted(paths):
+            source = stack.enter_context(xr.open_dataset(path, decode_times=True, **open_kwargs))
+            datasets.append(_annotate_netcdf_forecast(source, path, references[path], policy))
+        ds = xr.concat(datasets, dim="time", data_vars="minimal", coords="minimal", compat="override", join="exact")
+        ds.set_close(stack.pop_all().close)
+    return ds
+
+
 def _promote_time_coordinate(loaded_obj: xr.Dataset, name: str, policy: Dict[str, Any] | None = None) -> xr.Dataset:
     """Normalize declared/CF-described forecast coordinates for pairing.
 
@@ -252,7 +493,12 @@ def _promote_time_coordinate(loaded_obj: xr.Dataset, name: str, policy: Dict[str
     """
     ds = loaded_obj
     policy = policy or {}
-    valid_name: Hashable | None = _time_role(ds, policy.get("valid_time"), "time")
+    # An indexed datetime `time` dimension coordinate is the canonical sample
+    # axis (built per file before multi-file concatenation). It outranks scalar
+    # CF aliases such as a GRIB validDate that concatenation collapsed to the
+    # first file's value.
+    indexed_time = "time" in ds.indexes and ds["time"].dims == ("time",) and ds["time"].dtype.kind == "M"
+    valid_name: Hashable | None = "time" if indexed_time else _time_role(ds, policy.get("valid_time"), "time")
     reference_name = _time_role(ds, policy.get("forecast_reference_time"), "forecast_reference_time", {valid_name} if valid_name else None)
     lead_name = _time_role(ds, policy.get("lead_time"), "forecast_period", {n for n in (valid_name, reference_name) if n})
 
@@ -272,9 +518,14 @@ def _promote_time_coordinate(loaded_obj: xr.Dataset, name: str, policy: Dict[str
     # MonetIO and other readers sometimes expose valid time under `time`.
     # An explicit role mapping resolves that without imposing a reader-specific rule.
     rename = {}
-    if reference_name and reference_name != valid_name and reference_name != "forecast_reference_time":
+    if (
+        reference_name
+        and reference_name != valid_name
+        and reference_name != "forecast_reference_time"
+        and "forecast_reference_time" not in ds.variables
+    ):
         rename[reference_name] = "forecast_reference_time"
-    if lead_name and lead_name != valid_name and lead_name != "lead_time":
+    if lead_name and lead_name != valid_name and lead_name != "lead_time" and "lead_time" not in ds.variables:
         rename[lead_name] = "lead_time"
     if rename:
         ds = ds.rename(rename)
@@ -318,6 +569,19 @@ def _promote_time_coordinate(loaded_obj: xr.Dataset, name: str, policy: Dict[str
 
     if valid.ndim == 0:
         scalar_time = pd.to_datetime(valid.values) if np.asarray(valid.values).dtype.kind in ("U", "S") else valid.values
+        if "time" in ds.dims:
+            # The sample axis already exists (typically concatenated GRIB
+            # files). Expanding it again would raise "Dimension time already
+            # exists"; fill/overwrite the missing time index instead. Only a
+            # single-sample axis can be labeled from one scalar valid time.
+            if ds.sizes["time"] != 1:
+                logger.warning(
+                    "Dataset '%s' has %d records on its time axis but only a scalar valid time; leaving the time index unchanged.",
+                    name,
+                    ds.sizes["time"],
+                )
+                return ds
+            return ds.assign_coords(time=("time", [scalar_time]))
         return ds.expand_dims(time=[scalar_time])
 
     forecast_dims = list(valid.dims)
@@ -329,7 +593,83 @@ def _promote_time_coordinate(loaded_obj: xr.Dataset, name: str, policy: Dict[str
     else:
         ds = ds.assign_coords(time=valid)
     ds = ds.assign_coords(valid_time=ds["time"])
+    # Re-assert the sample-axis index: assigning a coordinate can leave the
+    # dimension indexed by position rather than by its datetime values.
+    if ds["time"].dims == ("time",) and ds["time"].dtype.kind == "M":
+        ds = ds.assign_coords(time=pd.Index(ds["time"].values, name="time"))
     logger.info("Normalized declared forecast time coordinates for '%s'.", name)
+    return ds
+
+
+def _coerce_sel_label(coord: xr.DataArray, label: Any) -> Any:
+    """Normalize labels against timedelta coordinates.
+
+    Strings like '3 hours' are parsed as timedeltas; plain numbers are
+    interpreted as hours, matching the readers' integer ``lead_time`` option.
+    """
+    if coord.dtype.kind != "m":
+        return label
+
+    def _as_timedelta(value: Any) -> Any:
+        if isinstance(value, str):
+            return pd.to_timedelta(value)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return pd.to_timedelta(value, unit="h")
+        return value
+
+    if isinstance(label, slice):
+        return slice(_as_timedelta(label.start), _as_timedelta(label.stop), label.step)
+    if isinstance(label, (list, tuple)):
+        return [_as_timedelta(item) for item in label]
+    return _as_timedelta(label)
+
+
+def _sel_labels(ds: xr.Dataset, labels: Dict[Any, Any]) -> xr.Dataset:
+    """Coordinate selection that also works on non-unique forecast indexes.
+
+    Multi-cycle forecast datasets repeat lead times (and can repeat valid
+    times), and pandas label indexing then raises ``InvalidIndexError``.
+    Selection on such coordinates falls back to value-based masks, which keep
+    every record matching the requested labels.
+    """
+    index_sel: Dict[Any, Any] = {}
+    mask_sel: Dict[Any, Any] = {}
+    for key, label in labels.items():
+        coord = ds[key]
+        label = _coerce_sel_label(coord, label)
+        index = ds.indexes.get(key)
+        non_unique = index is not None and not index.is_unique
+        if coord.ndim == 1 and coord.dims == (key,) and non_unique:
+            mask_sel[key] = label
+        else:
+            index_sel[key] = label
+    if index_sel:
+        try:
+            ds = ds.sel(index_sel)
+        except (TypeError, KeyError, pd.errors.InvalidIndexError) as error:
+            message = str(error)
+            if "slice" not in message and "index" not in message.lower():
+                raise
+            # e.g. a numeric bound against a timedelta index, or a duplicate
+            # slice bound: fall back to value masks for these keys as well.
+            mask_sel.update(index_sel)
+    for key, label in mask_sel.items():
+        coord = ds[key]
+        if isinstance(label, slice):
+            mask = xr.ones_like(coord, dtype=bool)
+            if label.start is not None:
+                mask = mask & (coord >= label.start)
+            if label.stop is not None:
+                mask = mask & (coord <= label.stop)
+        elif isinstance(label, (list, tuple, np.ndarray, pd.Index)):
+            mask = coord.isin(list(label))
+        else:
+            mask = coord == label
+        # The mask lives on the coordinate's dimension (e.g. lead_time(time)),
+        # which need not share the coordinate's name.
+        if coord.ndim != 1:
+            raise ValueError(f"Coordinate selection on multidimensional coordinate '{key}' requires label indexing.")
+        ds = ds.isel({coord.dims[0]: mask})
     return ds
 
 
@@ -368,7 +708,19 @@ def load_data(
     import monetio
 
     kwargs = dict(kwargs)
-    kwargs = _expand_local_grib_files(kwargs, dataset_type, name)
+    # Feature 002: the DAG injects the declared family name; it is an MDT
+    # option (never forwarded to the reader). Conventions are applied after
+    # a fresh retrieval only — prepared stores already carry them.
+    family_name = kwargs.pop("family", None)
+    # FR-024: CERES-class radiation has no monetio reader; user-provided
+    # gridded files load through a generic, validated xarray path.
+    use_forecast_manifest = kwargs.get("forecast_manifest") is not None and not kwargs.get("existing_zarr", False)
+    if dataset_type == "ceres_local" and not kwargs.get("existing_zarr", False) and not use_forecast_manifest:
+        ds = _load_generic_gridded(name, kwargs)
+        ds = update_history(ds, f"Loaded '{name}' via generic gridded ingestion (ceres_local).")
+        return ds
+    if not use_forecast_manifest:
+        kwargs = _expand_local_grib_files(kwargs, dataset_type, name)
     time_axis_policy = kwargs.pop("time_axis", None)
     if time_axis_policy is not None and not isinstance(time_axis_policy, dict):
         raise ValueError(f"Dataset '{name}': time_axis must be a mapping of forecast coordinate roles to variable names.")
@@ -377,7 +729,10 @@ def load_data(
     # which never accepts it and would forward it into xr.open_dataset. Only
     # request it for readers whose open_dataset actually declares the parameter,
     # so the rest of the workflow still never has to branch on a pandas view.
-    if _reader_accepts_as_xarray(dataset_type):
+    # Direct existing-store loads never call the reader, so probing its
+    # signature here would needlessly import/register it (and, under a mocked
+    # monetio in tests, leave a stale registry entry that later collides).
+    if not kwargs.get("existing_zarr", False) and not use_forecast_manifest and _reader_accepts_as_xarray(dataset_type):
         kwargs["as_xarray"] = True
 
     # Extract optional isel / sel dictionary for general dimension subsetting
@@ -429,19 +784,24 @@ def load_data(
             # Safely filter dictionary keys to those actually present in the dataset coordinates/dimensions
             valid_sel = {k: v for k, v in sel_dict.items() if k in loaded_obj.coords or k in loaded_obj.dims}
             if valid_sel:
-                loaded_obj = loaded_obj.sel(valid_sel)
+                loaded_obj = _sel_labels(loaded_obj, valid_sel)
                 logger.info("Applied sel subsetting on '%s': %s", name, valid_sel)
 
-        # Dynamically calculate wind speed if U and V wind components are present
+        # Dynamically calculate wind speed if U and V wind components are
+        # present — GRIDDED MODEL data only (y/x dims). Point observation
+        # datasets may carry family-derived u_wind/v_wind; deriving a model-
+        # named WSPD variable on them collides with the real model field at
+        # pairing and silently compares observations against themselves.
         import numpy as np
 
-        if "UGRD" in loaded_obj.variables and "VGRD" in loaded_obj.variables:
+        gridded = "y" in loaded_obj.dims and "x" in loaded_obj.dims
+        if gridded and "UGRD" in loaded_obj.variables and "VGRD" in loaded_obj.variables:
             if "WSPD_10maboveground" not in loaded_obj.variables:
                 loaded_obj["WSPD_10maboveground"] = np.sqrt(loaded_obj["UGRD"] ** 2 + loaded_obj["VGRD"] ** 2)
                 loaded_obj["WSPD_10maboveground"].attrs["long_name"] = "Wind Speed"
                 loaded_obj["WSPD_10maboveground"].attrs["units"] = "m s-1"
                 logger.info("Dynamically calculated 'WSPD_10maboveground' from UGRD and VGRD for '%s'", name)
-        elif "u_wind" in loaded_obj.variables and "v_wind" in loaded_obj.variables:
+        elif gridded and "u_wind" in loaded_obj.variables and "v_wind" in loaded_obj.variables:
             if "WSPD_10maboveground" not in loaded_obj.variables:
                 loaded_obj["WSPD_10maboveground"] = np.sqrt(loaded_obj["u_wind"] ** 2 + loaded_obj["v_wind"] ** 2)
                 loaded_obj["WSPD_10maboveground"].attrs["long_name"] = "Wind Speed"
@@ -531,7 +891,7 @@ def load_data(
     icechunk_url_check = kwargs.get("icechunk_url") or kwargs.get("icechunk_repo", "")
     store_path_check = kwargs.get("store_path", f"./zarr_stores/{name}/") if not is_icechunk_check else ""
 
-    if not kwargs.get("existing_zarr", False):
+    if not kwargs.get("existing_zarr", False) and not use_forecast_manifest:
         auto_use_existing = False
         if is_icechunk_check and icechunk_url_check and not icechunk_url_check.startswith("s3://"):
             icechunk_path = Path(icechunk_url_check)
@@ -588,11 +948,14 @@ def load_data(
                             store=s3_conf,
                         )
                         config.set_virtual_chunk_container(container)
-                    authorize = {prefix: None for prefix in prefixes}
+                    # Keep saved containers (e.g. local-file file:// refs).
+                    saved_containers = icechunk.Repository.open(storage).config.virtual_chunk_containers or {}
+                    for container in saved_containers.values():
+                        config.set_virtual_chunk_container(container)
                     repo = icechunk.Repository.open(
                         storage,
                         config=config,
-                        authorize_virtual_chunk_access=authorize,
+                        authorize_virtual_chunk_access=dict.fromkeys(set(prefixes) | set(saved_containers)),
                     )
                     session = repo.readonly_session(branch="main")
                     ds_check = xr.open_zarr(session.store, consolidated=False)
@@ -726,11 +1089,17 @@ def load_data(
                         )
                         config.set_virtual_chunk_container(container)
 
-                    authorize = {prefix: None for prefix in prefixes}
+                    # Preserve containers saved in the repo (e.g. local-file
+                    # file:// containers for prepared local GRIB references);
+                    # a fresh S3-only config would make those refs unreadable.
+                    saved_containers = icechunk.Repository.open(storage).config.virtual_chunk_containers or {}
+                    for container in saved_containers.values():
+                        config.set_virtual_chunk_container(container)
+
                     repo = icechunk.Repository.open(
                         storage,
                         config=config,
-                        authorize_virtual_chunk_access=authorize,
+                        authorize_virtual_chunk_access=dict.fromkeys(set(prefixes) | set(saved_containers)),
                     )
                     session = repo.readonly_session(branch="main")
                     ds = xr.open_zarr(session.store, consolidated=False, **zarr_kwargs)
@@ -751,6 +1120,26 @@ def load_data(
             except Exception as e:
                 logger.error("Failed to load existing Zarr store '%s': %s", name, e)
                 raise
+
+    def _finalize(loaded: xr.Dataset | xr.DataArray) -> xr.Dataset | xr.DataArray:
+        """Subsets + family conventions for freshly retrieved data."""
+        loaded = _apply_subsets(loaded)
+        if family_name:
+            from mdt.families import apply_family_conventions, get_family
+
+            loaded = apply_family_conventions(loaded, get_family(str(family_name)))
+        return loaded
+
+    if use_forecast_manifest:
+        manifest_ds = _load_netcdf_forecast(name, kwargs, time_axis_policy or {})
+        try:
+            result = _finalize(update_history(manifest_ds, f"Loaded '{name}' using forecast_manifest '{kwargs['forecast_manifest']}'."))
+        except Exception:
+            manifest_ds.close()
+            raise
+        if result is not manifest_ds:
+            result.set_close(manifest_ds.close)
+        return result
 
     # 2. Attempt VirtualiZarr Loading if enabled
     use_virtualizarr = kwargs.get("use_virtualizarr", False) or kwargs.get("use_icechunk", False)
@@ -783,14 +1172,12 @@ def load_data(
         try:
             # Call monetio.load with all VirtualiZarr parameters
             load_kwargs = _normalize_virtualizarr_kwargs(kwargs)
-            ds = monetio.load(dataset_type, **load_kwargs)
-            ds = _prefer_xarray_result(ds)
+            loaded = _prefer_xarray_result(monetio.load(dataset_type, **load_kwargs))
             logger.info("Successfully loaded '%s' via VirtualiZarr pathway.", name)
 
             # Add MDT provenance tracking
             msg = f"Loaded dataset '{name}' via VirtualiZarr (backend={backend})."
-            ds = update_history(ds, msg)
-            return _apply_subsets(ds)
+            return _apply_subsets(update_history(loaded, msg))
 
         except TypeError as e:
             # OptionUnsupportedError subclasses TypeError but reports "does not
@@ -806,18 +1193,16 @@ def load_data(
             )
             fallback_kwargs = _strip_virtualizarr_kwargs(kwargs)
             logger.info("Retrying standard monetio.load with kwargs: %s", fallback_kwargs)
-            ds = monetio.load(dataset_type, **fallback_kwargs)
-            ds = _prefer_xarray_result(ds)
+            loaded = _prefer_xarray_result(monetio.load(dataset_type, **fallback_kwargs))
             msg = f"Loaded dataset '{name}' (VirtualiZarr fallback used)."
-            ds = update_history(ds, msg)
-            return _apply_subsets(ds)
+            return _finalize(update_history(loaded, msg))
 
     # 3. Standard Loading Pathway
     try:
         load_kwargs = dict(kwargs)
         while True:
             try:
-                ds = monetio.load(dataset_type, **load_kwargs)
+                raw = monetio.load(dataset_type, **load_kwargs)
                 break
             except Exception as e:
                 # Reader-namespace options (as_xarray for tabular readers; URL
@@ -836,18 +1221,104 @@ def load_data(
                 )
                 load_kwargs = {k: v for k, v in load_kwargs.items() if k != option}
 
-        ds = _prefer_xarray_result(ds)
+        loaded = _prefer_xarray_result(raw)
 
         # Provenance Tracking
         msg = f"Loaded dataset '{name}' using type '{dataset_type}' with params {load_kwargs}."
-        ds = update_history(ds, msg)
+        loaded = update_history(loaded, msg)
 
         logger.info("Successfully loaded dataset '%s'", name)
-        return _apply_subsets(ds)
+        return _finalize(loaded)
 
     except Exception as e:
         logger.error("Failed to load dataset '%s': %s", name, e)
         raise
+
+
+def _sanitize_object_variables(data: xr.Dataset | xr.DataArray) -> xr.Dataset | xr.DataArray:
+    """Make object-dtype variables serializable before Zarr/Icechunk writes.
+
+    GRIB readers (grib2io's xarray backend) attach scalar metadata coordinates
+    such as ``typeOfAerosol`` whose value is ``None`` when the key does not
+    apply to the selected messages. xarray cannot infer a dtype for object
+    arrays containing ``None`` and aborts the write with
+    "unable to infer dtype on variable None".
+
+    Rules:
+    - Variables whose values are all ``None`` carry no information: drop them
+      (they are metadata placeholders, not data).
+    - String/bytes/numeric object arrays keep their data; ``None`` entries are
+      replaced with a typed fill value (""/b""/NaN) so a concrete dtype can be
+      inferred.
+    - Anything else raises a clear error naming the offending variable.
+
+    The input is not mutated: callers pass a shallow copy (as ``save_data``
+    does), and variable data is replaced, never edited in place.
+    """
+    if isinstance(data, xr.Dataset):
+        var_names = list(data.variables)
+    else:
+        var_names = list(data.coords)
+        if data.dtype == object:
+            var_names.append(data.name if data.name is not None else "<data>")
+
+    for var_name in var_names:
+        if isinstance(data, xr.Dataset):
+            variable = data[var_name].variable
+        elif var_name in data.coords:
+            variable = data.coords[var_name].variable
+        else:
+            variable = data.variable
+        if variable.dtype != object:
+            continue
+
+        values = np.asarray(variable.values)
+
+        # grib2io wraps GRIB codes in Grib2Metadata objects that expose the
+        # numeric code via __index__/.value. Unwrap any index-able metadata
+        # objects to plain ints before classification (also avoids their
+        # custom __eq__ performing table lookups during the None mask).
+        builtin_types = (str, bytes, int, float, bool, np.integer, np.floating, np.bool_)
+        unwrapped = []
+        changed = False
+        for value in values.flat:
+            if value is None or isinstance(value, builtin_types):
+                unwrapped.append(value)
+            else:
+                try:
+                    unwrapped.append(operator.index(value))
+                    changed = True
+                except TypeError:
+                    unwrapped.append(value)
+        if changed:
+            values = np.array(unwrapped, dtype=object).reshape(values.shape)
+            variable.data = values
+
+        # xarray coerces None to NaN on assignment, so treat both as missing.
+        none_mask = (values == None) | (values != values)  # noqa: E711 - elementwise on object arrays
+        non_none = values[~none_mask]
+
+        if non_none.size == 0:
+            if var_name == getattr(data, "name", None) and isinstance(data, xr.DataArray):
+                raise ValueError(f"Cannot serialize DataArray '{var_name}': all values are None.")
+            logger.warning("Dropping None-valued metadata variable '%s' before serialization.", var_name)
+            data = data.drop_vars([var_name])
+            continue
+
+        if all(isinstance(v, str) for v in non_none):
+            cleaned = np.where(none_mask, "", values).astype(str)
+        elif all(isinstance(v, bytes) for v in non_none):
+            cleaned = np.where(none_mask, b"", values).astype(bytes)
+        elif all(isinstance(v, (int, float, np.integer, np.floating, bool, np.bool_)) for v in non_none):
+            cleaned = np.where(none_mask, np.nan, values).astype(float)
+        else:
+            raise ValueError(
+                f"Cannot serialize variable '{var_name}': object dtype with unsupported Python values "
+                f"({sorted({type(v).__name__ for v in non_none})})."
+            )
+        variable.data = cleaned
+
+    return data
 
 
 def save_data(
@@ -878,6 +1349,31 @@ def save_data(
     if not isinstance(data, (xr.Dataset, xr.DataArray)):
         raise TypeError(f"Only xarray Dataset or DataArray objects can be saved, got {type(data).__name__}")
 
+    # Materialize lazy (Dask-backed) data before writing. Reader-produced
+    # graphs (e.g. grib2io decode chains wrapped in dask-expr HLG sequences)
+    # are not serializable by the distributed scheduler, so computing them
+    # with the default (distributed) scheduler fails with
+    # "Could not serialize object of type _HLGExprSequence". Use the local
+    # threaded scheduler: the write stays self-contained in this worker and
+    # prepared datasets are bounded by the request.
+    # Combined multi-model datasets can carry inconsistent per-variable chunk
+    # shapes along shared dims; even .chunks raises on those, so unify first
+    # (no-op for numpy-backed data), then materialize.
+    data = data.unify_chunks()
+    if any(hasattr(v.data, "dask") for v in (data.variables.values() if isinstance(data, xr.Dataset) else [data.variable])):
+        # Bound the thread pool: the default ThreadPoolExecutor sizes itself to
+        # the CPU count, which on a large shared login node spawns ~1000 threads
+        # and can deadlock/GIL-thrash on a big materialization. A small fixed
+        # pool keeps the write stable and self-contained in this worker.
+        from concurrent.futures import ThreadPoolExecutor
+
+        import dask
+
+        n_workers = max(1, min(8, os.cpu_count() or 1))
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            with dask.config.set(pool=pool):
+                data = data.compute(scheduler="threads")
+
     # Clear variable and coordinate encodings to prevent write failures
     # from decode-only backend codecs (such as grib2io/Grib2SerializerCodec) when writing to Zarr.
     data = data.copy(deep=False)
@@ -888,6 +1384,10 @@ def save_data(
         for coord in data.coords:
             data[coord].encoding = {}
     data.encoding = {}
+
+    # GRIB metadata placeholders (e.g. scalar 'typeOfAerosol' = None) are not
+    # serializable; drop or type them before handing the data to to_zarr.
+    data = _sanitize_object_variables(data)
 
     import pathlib
     import shutil
@@ -920,15 +1420,26 @@ def save_data(
             logger.error("Failed to save to Icechunk: %s", e)
             raise
     elif backend == "zarr":
-        # Ensure target directory is clean (idempotency rule)
-        if pathlib.Path(url).exists():
-            shutil.rmtree(url)
-        pathlib.Path(url).parent.mkdir(parents=True, exist_ok=True)
+        # Atomic write (feature 001-prep-fixed-allocation, research.md R4):
+        # write to a sibling tmp dir, then rename over the target so an
+        # interrupted save never leaves a half-written store that could be
+        # mistaken for a complete cache. The previous store survives until
+        # the new one is fully written.
+        target = pathlib.Path(url)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_name(f"{target.name}.tmp-{os.getpid()}")
+        if tmp_path.exists():
+            shutil.rmtree(tmp_path)
 
         try:
-            data.to_zarr(url, mode="w", **kwargs)
+            data.to_zarr(str(tmp_path), mode="w", **kwargs)
+            if target.exists():
+                shutil.rmtree(target)
+            tmp_path.replace(target)
             logger.info("Successfully saved dataset '%s' to Zarr at '%s'", name, url)
         except Exception as e:
+            if tmp_path.exists():
+                shutil.rmtree(tmp_path, ignore_errors=True)
             logger.error("Failed to save to Zarr: %s", e)
             raise
     else:

@@ -30,6 +30,10 @@ jobs:
           create-args: >-
             python=3.12
             c-compiler
+            cxx-compiler
+            fortran-compiler
+            mpich
+            proj
           condarc: |
             channels:
               - conda-forge
@@ -63,6 +67,10 @@ jobs:
           create-args: >-
             python=${{ matrix.python-version }}
             c-compiler
+            cxx-compiler
+            fortran-compiler
+            mpich
+            proj
           condarc: |
             channels:
               - conda-forge

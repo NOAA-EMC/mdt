@@ -20,7 +20,7 @@ MDT requires Python 3.11+. We recommend using a Conda/Mamba environment.
 
 ```bash
 # Create and activate environment
-mamba create -n mdt -c conda-forge python=3.11 esmpy uv c-compiler
+mamba create -n mdt -c conda-forge python=3.11 uv c-compiler cxx-compiler fortran-compiler mpich proj
 mamba activate mdt
 
 # Install MDT with tested dependencies from the committed lockfile
@@ -65,8 +65,8 @@ mdt --help
 For more detailed information, please visit our [official documentation](https://NOAA-EMC.github.io/mdt/).
 
 The locked `uv sync` command reproduces the tested dependency set. `--active`
-uses the activated Conda environment and `--inexact` retains its ESMF bindings.
-A C compiler is required to build the MONET interpolation dependency. Ordinary
-`pip install -e ".[prefect,dask]"` pins the direct MONET revisions but does not
-lock all transitive dependencies. For ecFlow execution, install `ecflow` from
+uses the activated Conda environment and `--inexact` retains site-installed packages.
+Building MONET’s interpolation dependencies requires C, C++, and Fortran compilers and MPI development headers. On HPC, use the site’s supported MPI toolchain. Ordinary
+`pip install -e ".[prefect,dask]"` uses the declared MONET sources but does not
+reproduce the dependency revisions in the lockfile. For ecFlow execution, install `ecflow` from
 Conda Forge in the operational environment; MDT does not install its bindings.

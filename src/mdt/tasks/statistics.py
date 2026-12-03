@@ -3,6 +3,7 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Union, cast
 
+import numpy as np
 import pandas as pd
 import xarray as xr
 
@@ -28,6 +29,12 @@ def compute_statistics(
     When a ``regions`` list is present in kwargs, computes metrics separately
     for each region by filtering the input data and substituting ``{region}``
     in the savename. Spaces in region names are replaced with underscores.
+
+    When the input carries a model dimension, metrics are computed per model.
+    Without regions, a specified ``savename`` receives one combined table with
+    a column per model (labeled by the model coordinate values) instead of
+    separate per-model files. With regions, per-model savename suffixes are
+    kept so region placeholders remain distinct.
 
     Parameters
     ----------
@@ -67,21 +74,41 @@ def compute_statistics(
     """
     kwargs = dict(kwargs)
     input_data = to_xarray(input_data)
+    # Separation of concerns: region definitions live in MONET; MDT only
+    # resolves an optional `region_mask` name into a region list.
+    from mdt.tasks.region_masks import resolve_region_options
+
+    kwargs = resolve_region_options(kwargs)
     regions = kwargs.pop("regions", None)
 
     model_dim = kwargs.pop("model_dim", input_data.attrs.get("mdt_model_dim", "model") if isinstance(input_data, xr.Dataset) else "model")
     if isinstance(input_data, xr.Dataset) and model_dim in input_data.dims:
         results = {}
+        savename = kwargs.get("savename")
         for model in input_data[model_dim].values.tolist():
             model_kwargs = dict(kwargs)
-            if model_kwargs.get("savename"):
-                path = Path(model_kwargs["savename"])
-                model_kwargs["savename"] = str(path.with_name(f"{path.stem}_{model}{path.suffix}"))
+            if regions:
+                # Per-region files need distinct names: keep the per-model suffix.
+                if model_kwargs.get("savename"):
+                    path = Path(model_kwargs["savename"])
+                    model_kwargs["savename"] = str(path.with_name(f"{path.stem}_{model}{path.suffix}"))
+            else:
+                # All models share one output file with per-model columns.
+                model_kwargs.pop("savename", None)
             model_data = input_data.sel({model_dim: model})
             results[str(model)] = compute_statistics(
                 name=f"{name}_{model}", metrics=metrics, input_data=model_data, kwargs={**model_kwargs, **({"regions": regions} if regions else {})}
             )
+        if savename and not regions:
+            _save_combined_statistics(name, results, savename)
         return results
+
+    # Feature 002 (FR-010, data-model.md §6): grouped statistics. Each group
+    # (e.g. pressure level or band) gets its own column in one combined table,
+    # with a mandatory sample-count row 'n' (SC-003).
+    group_by = kwargs.pop("group_by", None)
+    if group_by:
+        return _compute_grouped(name, metrics, input_data, kwargs, group_by)
 
     if regions:
         if not isinstance(input_data, xr.Dataset):
@@ -89,7 +116,58 @@ def compute_statistics(
         savename_template = kwargs.get("savename", "")
         if "{region}" not in savename_template:
             raise ValueError(f"Statistics '{name}': savename must contain '{{region}}' placeholder when regions are specified.")
-        region_var = _find_region_variable(input_data)
+        region_var = _find_region_variable(input_data, kwargs.get("region_mask_name"))
+        # No materialization here. Paired data arrives already materialized
+        # from the pairing boundary; calling .compute() inside a Dask worker
+        # is a nested-compute hazard that OOM-killed the scheduler on the
+        # 6-month global run (workers each duplicated the full dataset).
+
+        # Backend choice: sum-derivable metrics (rmse/mb/mae/r2/corr/ioa_m/nse)
+        # are computed for ALL regions in a couple of grouped passes (flox
+        # accelerates the reduction) instead of one full pass per region and
+        # metric. Metrics needing the raw distribution (fac2, wasserstein, ...)
+        # still take the per-region path. `stats_backend: per_region` forces
+        # the old behaviour.
+        from mdt.tasks.grouped_stats import compute_grouped_metrics, supported_metrics
+
+        backend = str(kwargs.pop("stats_backend", "auto")).lower()
+        derivable, unsupported = supported_metrics(metrics)
+        obs_var = kwargs.get("obs_var", "obs")
+        mod_var = kwargs.get("mod_var", "mod")
+        weights = kwargs.get("weights")
+        weights_name = weights if isinstance(weights, str) else None
+        use_grouped = backend != "per_region" and bool(derivable) and obs_var in input_data and mod_var in input_data
+
+        all_results: Dict[str, Any] = {}
+        if use_grouped:
+            grouped = compute_grouped_metrics(
+                input_data,
+                input_data[region_var],
+                [*derivable, "n"],
+                obs_var,
+                mod_var,
+                weights=weights_name,
+            )
+            labels = list(next(iter(grouped.values()), {}))
+            logger.info(
+                "Statistics '%s': grouped backend computed %d metric(s) for %d region(s) in one reduction.",
+                name,
+                len(derivable),
+                len(labels),
+            )
+            for region in labels:
+                region_results: dict[str, xr.Dataset | xr.DataArray] = {metric: vals[region] for metric, vals in grouped.items() if region in vals}
+                if unsupported:
+                    # Raw-distribution metrics for this region only.
+                    filtered = _filter_by_region(input_data, region_var, region)
+                    if not _is_empty(filtered):
+                        raw_kwargs = {k: v for k, v in kwargs.items() if k not in {"savename"}}
+                        region_results.update(_compute_single(name, unsupported, filtered, raw_kwargs))
+                region_savename = savename_template.replace("{region}", str(region).replace(" ", "_"))
+                _save_statistics(name, region_results, region_savename)
+                all_results[str(region)] = region_results
+            return all_results
+
         all_results = {}
         for region in regions:
             filtered = _filter_by_region(input_data, region_var, region)
@@ -143,6 +221,13 @@ def _compute_single(
             raise ValueError(f"Unknown monet_stats metric(s): {', '.join(missing)}")
 
         results = {}
+        if kwargs.get("include_sample_count") and isinstance(input_data, xr.Dataset):
+            obs_name = kwargs.get("obs_var", "obs")
+            mod_name = kwargs.get("mod_var", "mod")
+            obs, mod = input_data[obs_name], input_data[mod_name]
+            valid = np.isfinite(obs) & np.isfinite(mod)
+            results["n"] = valid.sum()
+            input_data = input_data.assign({obs_name: obs.where(valid), mod_name: mod.where(valid)})
         for metric_name, metric_func in resolved_metrics:
             logger.debug("Processing metric: %s", metric_name)
 
@@ -154,7 +239,7 @@ def _compute_single(
                 msg = f"Computed {metric_name} with params: {kwargs}"
                 result = update_history(result, msg)
 
-                results[metric_name] = cast(Union[xr.Dataset, xr.DataArray], result)
+                results[metric_name] = result
             except Exception as e:
                 logger.error("Failed to compute %s: %s", metric_name, e)
                 raise
@@ -164,13 +249,69 @@ def _compute_single(
         # Save results to file if savename is specified
         savename = kwargs.get("savename")
         if savename:
-            _save_statistics(name, results, savename)
+            role = input_data.attrs.get("reference_role") if isinstance(input_data, xr.Dataset) else None
+            source = input_data.attrs.get("reference_source") if isinstance(input_data, xr.Dataset) else None
+            _save_statistics(name, results, savename, reference_role=role, reference_source=source)
 
         return results
 
     except ImportError:
         logger.error("monet-stats is not installed. Please install it to use this task.")
         raise
+
+
+_GROUP_DIM_ALIASES = {
+    "level": ("level", "lev", "z", "pressure", "plev"),
+    "band": ("band",),
+    "region": ("region",),
+}
+
+
+def _compute_grouped(
+    name: str,
+    metrics: List[str],
+    input_data: Union[xr.Dataset, xr.DataArray],
+    kwargs: Dict[str, Any],
+    group_by: Any,
+) -> Dict[str, Any]:
+    """Per-group statistics with sample counts (feature 002 FR-010/SC-003).
+
+    ``group_by`` names a grouping key (``level``, ``band``, ``region``); the
+    corresponding dimension/coordinate is resolved via known aliases. Each
+    group value is computed independently (never silently aggregated across
+    levels) and written as one combined table with a column per group plus a
+    mandatory ``n`` row counting valid obs/model pairs.
+    """
+    import numpy as np
+
+    keys = [group_by] if isinstance(group_by, str) else list(group_by)
+    if len(keys) != 1:
+        raise ValueError(f"Statistics '{name}': group_by supports one key in v1, got {keys}.")
+    key = str(keys[0])
+    if not isinstance(input_data, xr.Dataset):
+        raise ValueError(f"Statistics '{name}': group_by requires an xarray Dataset.")
+    candidates = _GROUP_DIM_ALIASES.get(key, (key,))
+    dim = next((c for c in candidates if c in input_data.dims or c in input_data.coords), None)
+    if dim is None:
+        raise ValueError(f"Statistics '{name}': group_by '{key}' not found (looked for {candidates}).")
+    values = np.unique(input_data[dim].values)
+    obs_var = kwargs.get("obs_var", "obs")
+    mod_var = kwargs.get("mod_var", "mod")
+    savename = kwargs.pop("savename", None)
+    results: Dict[str, Any] = {}
+    for value in values:
+        subset = input_data.sel({dim: value})
+        label = f"{key}={value}"
+        group_results = _compute_single(f"{name}_{label}", metrics, subset, dict(kwargs))
+        if obs_var in subset and mod_var in subset:
+            valid = subset[obs_var].notnull() & subset[mod_var].notnull()
+            group_results["n"] = xr.DataArray(int(valid.sum().compute() if hasattr(valid.sum(), "compute") else valid.sum()))
+        else:
+            group_results["n"] = xr.DataArray(0)
+        results[label] = group_results
+    if savename:
+        _save_combined_statistics(name, results, savename)
+    return results
 
 
 def _find_metric(module: Any, metric_name: str) -> Any:
@@ -264,7 +405,20 @@ def _execute_metric(
         raise ValueError("allow_unweighted_fallback must be a boolean.")
 
     # Filter out MDT-specific keys for the standard metric call
-    call_kwargs = {k: v for k, v in kwargs.items() if k not in ["obs_var", "mod_var", "weights", "dim", "savename", "allow_unweighted_fallback"]}
+    # MDT-only keys never reach a monet-stats metric signature.
+    _mdt_keys = {
+        "obs_var",
+        "mod_var",
+        "weights",
+        "dim",
+        "savename",
+        "allow_unweighted_fallback",
+        "include_sample_count",
+        "region_mask_name",
+        "regions",
+        "group_by",
+    }
+    call_kwargs = {k: v for k, v in kwargs.items() if k not in _mdt_keys}
 
     if isinstance(data, (xr.Dataset, xr.DataArray)):
         # 1. Extract Target Data
@@ -347,25 +501,10 @@ def _execute_metric(
     raise TypeError(f"Statistics require xarray input, got {type(data).__name__}.")
 
 
-def _save_statistics(name: str, results: Dict[str, Any], savename: str) -> None:
-    """Save computed statistics to a file (CSV or Markdown).
-
-    Parameters
-    ----------
-    name : str
-        The statistics task name.
-    results : dict
-        Mapping of metric names to computed values.
-    savename : str
-        Output file path. Extension determines format:
-        - .csv → CSV file
-        - .md → Markdown table
-        - .json → JSON file
-        - anything else → Markdown table
-    """
+def _scalar_rows(results: Dict[str, Any]) -> Dict[str, Any]:
+    """Reduce each metric result to a single scalar value for tabular output."""
     import numpy as np
 
-    # Extract scalar values from results
     rows = {}
     for metric, value in results.items():
         if isinstance(value, xr.Dataset):
@@ -381,18 +520,95 @@ def _save_statistics(name: str, results: Dict[str, Any], savename: str) -> None:
         else:
             v = value
         rows[metric] = v
+    return rows
+
+
+def _save_combined_statistics(name: str, results: Dict[str, Dict[str, Any]], savename: str) -> None:
+    """Save multi-model statistics as one table with a column per model.
+
+    Parameters
+    ----------
+    name : str
+        The statistics task name.
+    results : dict
+        Mapping of model labels to their per-metric results dictionaries.
+    savename : str
+        Output file path. Extension determines format (.csv, .json, else
+        Markdown). Metrics are rows; each model label becomes a column.
+    """
+    rows = {model: _scalar_rows(model_results) for model, model_results in results.items()}
+    df = pd.DataFrame(rows)
+    df.index.name = "Metric"
+
+    if savename.endswith(".csv"):
+        df.to_csv(savename)
+        logger.info("Saved combined statistics to %s (CSV, %d models)", savename, len(rows))
+    elif savename.endswith(".json"):
+        df.to_json(savename, indent=2)
+        logger.info("Saved combined statistics to %s (JSON, %d models)", savename, len(rows))
+    else:
+        md = f"# Statistics: {name}\n\n"
+        models = list(rows)
+        md += "| Metric | " + " | ".join(models) + " |\n"
+        md += "|--------|" + "|".join(["-------"] * len(models)) + "|\n"
+        for metric in df.index:
+            cells = " | ".join(f"{df.loc[metric, model]:.4f}" for model in models)
+            md += f"| {metric} | {cells} |\n"
+        with Path(savename).open("w") as f:
+            f.write(md)
+        logger.info("Saved combined statistics to %s (Markdown, %d models)", savename, len(rows))
+
+
+def _save_statistics(
+    name: str,
+    results: Dict[str, Any],
+    savename: str,
+    reference_role: str | None = None,
+    reference_source: str | None = None,
+) -> None:
+    """Save computed statistics to a file (CSV or Markdown).
+
+    Parameters
+    ----------
+    name : str
+        The statistics task name.
+    results : dict
+        Mapping of metric names to computed values.
+    savename : str
+        Output file path. Extension determines format:
+        - .csv → CSV file
+        - .md → Markdown table
+        - .json → JSON file
+        - anything else → Markdown table
+    reference_role, reference_source : str, optional
+        FR-024: when the reference is a substitute (e.g. MERRA-2 radiation
+        standing in for CERES), every table states it — never presented as
+        the requested observations.
+    """
+    rows = _scalar_rows(results)
 
     df = pd.DataFrame([rows], index=[name])
+    substitute_note = None
+    if reference_role == "substitute":
+        substitute_note = f"substitute reference: {reference_source or 'reanalysis'} (not the requested observations)"
 
     if savename.endswith(".csv"):
         df.to_csv(savename)
         logger.info("Saved statistics to %s (CSV)", savename)
     elif savename.endswith(".json"):
-        df.to_json(savename, indent=2)
+        payload = df.to_dict()
+        if reference_role:
+            payload["reference_role"] = reference_role
+            payload["reference_source"] = reference_source
+        import json
+
+        Path(savename).write_text(json.dumps(payload, indent=2, default=str))
         logger.info("Saved statistics to %s (JSON)", savename)
     else:
         # Default: Markdown table
         md = f"# Statistics: {name}\n\n"
+        if substitute_note:
+            md += f"> **Reference**: {substitute_note}\n\n"
         md += "| Metric | Value |\n|--------|-------|\n"
         for metric, value in rows.items():
             md += f"| {metric} | {value:.4f} |\n"

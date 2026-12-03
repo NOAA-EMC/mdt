@@ -43,8 +43,13 @@ _virtualizarr_keys = {
 
 _mdt_postprocessing_keys = {"isel", "sel", "rename", "scale", "offset"}
 
+# MDT-owned options with a validated schema: they must be mappings, so the
+# arbitrary-string strategy below cannot generate them (load_data rejects a
+# non-mapping ``time_axis`` by design — see FR-021 forecast coordinate roles).
+_schema_owned_keys = _mdt_postprocessing_keys | {"time_axis"}
+
 _non_vz_kwargs = st.dictionaries(
-    keys=st.text(min_size=1, max_size=30).filter(lambda k: k not in _virtualizarr_keys),
+    keys=st.text(min_size=1, max_size=30).filter(lambda k: k not in _virtualizarr_keys and k not in _schema_owned_keys),
     values=st.text(min_size=1, max_size=30),
     min_size=0,
     max_size=5,
@@ -386,13 +391,15 @@ class TestLoadDataLogging:
         mock_session = MagicMock()
         mock_icechunk.Repository.open.return_value = mock_repo
         mock_repo.readonly_session.return_value = mock_session
+        mock_repo.config.virtual_chunk_containers = {}
         mock_session.store = "mock_store"
 
         with patch.dict("sys.modules", {"icechunk": mock_icechunk}), patch("xarray.open_zarr", return_value=mock_ds) as mock_open_zarr:
             res = self._call_load_data("existing_ice", "gefs", kwargs, mock_monetio)
 
         mock_icechunk.s3_storage.assert_called_once_with(bucket="repo", prefix=None, region="us-east-1")
-        mock_icechunk.Repository.open.assert_called_once()
+        # Two opens: a probe for the repo's saved containers, then the merged config.
+        assert mock_icechunk.Repository.open.call_count == 2
         assert mock_icechunk.Repository.open.call_args.kwargs["config"] is mock_icechunk.RepositoryConfig.return_value
         assert mock_icechunk.Repository.open.call_args.kwargs["authorize_virtual_chunk_access"] == {
             "s3://noaa-gefs-pds/": None,

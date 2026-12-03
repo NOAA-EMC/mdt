@@ -1,0 +1,126 @@
+# GCAFS surface radiation vs SURFRAD/SOLRAD — feature 002 US4 (radiation).
+#
+# Model: GCAFS sflux stream DSWRF/DLWRF (W m-2, verified surface fluxes).
+# Obs:   SURFRAD ghi (downwelling shortwave) and dw_ir (downwelling longwave),
+#        W m-2, per-variable QC flags applied (flag != 0 masked + counted).
+#        SOLRAD (msn) adds ghi/dni/dhi + downwelling IR (dpir).
+#
+# Both sides are already fluxes (W m-2), so the comparison is rate-vs-rate at
+# matched valid times. averaging_window alignment (accumulation_to_flux) is
+# available for models that publish J m-2 accumulations.
+#
+# Note: some SURFRAD sites are intermittently unavailable (e.g. tbl 403);
+# tolerate='input' (family default) skips a dead site with recorded provenance
+# rather than failing the network.
+#
+# Stage 1 - PREP:  mdt prep docs/examples/gcafs_surfrad_gaea.yaml
+# Stage 2 - COMPUTE: mdt script docs/examples/gcafs_surfrad_gaea.yaml -o run_surfrad_analysis.slurm
+#                    sbatch run_surfrad_analysis.slurm
+
+data:
+  gcafs_sflux:
+    type: "gefs"
+    kwargs:
+      files:
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-7]/12/model/atmos/master/gcafs.t12z.sflux.f0[012]*.grib2
+      filters:
+        shortName: ["DSWRF", "DLWRF"]
+        typeOfFirstFixedSurface: 1
+      sel:
+        lead_time: [0, 3, 6, 9, 12, 15, 18, 21]
+    zarr_store:
+      enabled: true
+      backend: "icechunk"
+      icechunk_url: "./zarr_stores/gcafs_sflux_may_icechunk"
+      max_scan_attempts: 5
+      network_timeout: 300.0
+      max_concurrent_requests: 4
+
+  surfrad_obs:
+    type: "surfrad"
+    family: surfrad
+    options:
+      dates: ["2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04",
+              "2026-05-05", "2026-05-06", "2026-05-07"]
+      sites: ["bon", "gwn", "psu"]   # verified live; tbl intermittently 403
+
+prep:
+  store_dir: ./zarr_stores
+  summary_file: prep_summary_surfrad.json
+
+pairing:
+  pair_gcafs_surfrad:
+    source: "gcafs_sflux"
+    target: "surfrad_obs"
+    method: "bilinear"
+    kwargs:
+      time_tolerance: "90min"
+
+statistics:
+  swdown_stats:
+    input: "pair_gcafs_surfrad"
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "ghi"
+      mod_var: "DSWRF"
+      savename: "gcafs_surfrad_swdown_stats.md"
+  lwdown_stats:
+    input: "pair_gcafs_surfrad"
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m"]
+    kwargs:
+      obs_var: "dw_ir"
+      mod_var: "DLWRF"
+      savename: "gcafs_surfrad_lwdown_stats.md"
+
+plots:
+  swdown_scatter:
+    input: "pair_gcafs_surfrad"
+    type: "scatter"
+    kwargs:
+      var1: "ghi"
+      var2: "DSWRF"
+      savename: "gcafs_surfrad_swdown_scatter.png"
+      title: "GCAFS vs SURFRAD Downwelling Shortwave"
+      alpha: 0.4
+  swdown_spatial:
+    input: "pair_gcafs_surfrad"
+    type: "spatial_bias_scatter"
+    kwargs:
+      savename: "gcafs_surfrad_swdown_spatial.png"
+      title: "GCAFS vs SURFRAD SW Down Bias"
+      col1: "ghi"
+      col2: "DSWRF"
+      cbar_kwargs:
+        label: "SW Down Bias (Model - Obs, W m-2)"
+      lon_coord: "longitude"
+      lat_coord: "latitude"
+
+execution:
+  orchestrator: dask
+  dask_interface: hsn0
+  default_cluster: compute
+  clusters:
+    compute:
+      mode: allocation
+    service:
+      mode: local
+      workers: 1
+  allocation:
+    nodes: 1
+    ntasks_per_node: 4
+    cpus_per_task: 8
+    walltime: "00:30:00"
+    account: bil-fire3
+    partition: batch
+    slurm_cluster: c6
+    interface: hsn0
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python
+  prep_allocation:
+    cpus: 4
+    walltime: "01:00:00"
+    account: bil-fire3
+    partition: dtn_f5_f6
+    slurm_cluster: es
+    extra_directives:
+      - "--constraint=f6"
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python

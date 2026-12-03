@@ -2,18 +2,11 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
-import pytest
 import xarray as xr
 
 from mdt.tasks.data import load_data
 from mdt.tasks.pairing import pair_data
 from mdt.tasks.statistics import compute_statistics
-
-
-@pytest.fixture(autouse=True)
-def _mock_esmf_manager(mocker):
-    """Keep mock-data workflow tests independent of ESMF initialization."""
-    mocker.patch("mdt.tasks.pairing._ensure_esmf_manager")
 
 
 def test_ufs_airnow_workflow(mocker):
@@ -50,12 +43,7 @@ def test_ufs_airnow_workflow(mocker):
     # Pair
     mock_regridder_obj = MagicMock()
     mock_regridder_obj.side_effect = lambda ds: xr.Dataset({"O3": (("node"), [0.4, 0.45])}, coords={"node": [0, 1], "time": times})
-    mocker.patch("xregrid.Regridder", return_value=mock_regridder_obj)
-    mocker.patch("monet.accessors.base.has_xregrid", True)
-    mocker.patch("monet.util.resample.has_xregrid", True)
-    import xregrid
-
-    mocker.patch("monet.util.resample.Regridder", xregrid.Regridder, create=True)
+    mocker.patch("monet.util.resample.resample", side_effect=lambda source, *_args, **_kwargs: mock_regridder_obj(source))
 
     paired = pair_data("ufs_airnow", "nearest", ds_mod, ds_obs, {"merge": True})
 

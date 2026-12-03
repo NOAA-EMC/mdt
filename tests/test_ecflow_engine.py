@@ -701,7 +701,7 @@ class TestGenerateTaskWrappersScriptContent:
         engine = EcFlowEngine(full_pipeline_dag, _make_config())
         engine.build_suite()
         script = _build_wrapper_script("stats_bias", engine.python_executable)
-        assert "load_artifact(data_dir, upstream_id)" in script
+        assert "load_artifact(data_dir, nid)" in script
         assert "save_artifact(data_dir, node_id, result)" in script
         assert "source_inputs = load_artifact(data_dir, source_inputs)" in script
         assert "input_data=inputs['input']" in script

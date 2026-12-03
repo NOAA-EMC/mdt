@@ -1,0 +1,111 @@
+# GCAFS sea-surface temperature vs GHRSST L4 analysis — feature 002 US5.
+#
+# GHRSST (NCEI AVHRR_OI / Geo-Polar, anonymous HTTPS) provides daily gridded
+# analysed SST. The family restricts the comparison to open ocean (mask==1)
+# and counts excluded land cells; time_mode is an explicit, recorded choice
+# ('native' vs 'emc' analysis-time offset — wrong convention shifts a day).
+#
+# DATA REQUIREMENT (verified 2026-11-25): the available GCAFS atmos output
+# (flux/sflux products) carries TMP at 2 m and on pressure levels + TSOIL
+# underground, but NO ocean skin/surface temperature field. A meaningful SST
+# comparison needs model skin temperature (TS/SKT at the ground surface) or
+# a coupled-ocean SST. This config is ready to run once such a field is
+# available; set gcafs_sst.kwargs.filters.shortName to the skin-temp field.
+# The GHRSST obs pipeline (load + ocean mask + K normalization) is live-
+# verified independently; see specs/002 quickstart.
+#
+# Stage 1 - PREP:  mdt prep docs/examples/gcafs_ghrsst_gaea.yaml
+# Stage 2 - COMPUTE: mdt script docs/examples/gcafs_ghrsst_gaea.yaml -o run_ghrsst_analysis.slurm
+
+data:
+  gcafs_sst:
+    type: "gefs"
+    kwargs:
+      files:
+        - /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050[1-7]/12/model/atmos/grib2/master/gcafs.t12z.sflux.f0[012]*.grib2
+      filters:
+        # Replace with the model skin/surface temperature field when present
+        # (e.g. TMP at typeOfFirstFixedSurface=1, or SKT). Not in current output.
+        shortName: ["TMP"]
+        typeOfFirstFixedSurface: 1
+      sel:
+        lead_time: [0, 6, 12, 18]
+    zarr_store:
+      enabled: true
+      backend: "icechunk"
+      icechunk_url: "./zarr_stores/gcafs_sst_may_icechunk"
+      max_scan_attempts: 5
+      network_timeout: 300.0
+      max_concurrent_requests: 4
+
+  ghrsst_obs:
+    type: "ghrsst"
+    family: ghrsst
+    options:
+      dates: ["2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04",
+              "2026-05-05", "2026-05-06", "2026-05-07"]
+      product: ghrsst_ncei_avhrr_anl
+      time_mode: native      # explicit; 'emc' would shift analysis time +24h
+
+prep:
+  store_dir: ./zarr_stores
+  summary_file: prep_summary_ghrsst.json
+
+pairing:
+  pair_gcafs_ghrsst:
+    source: "gcafs_sst"
+    target: "ghrsst_obs"
+    method: "bilinear"
+
+statistics:
+  sst_stats:
+    input: "pair_gcafs_ghrsst"
+    metrics: ["rmse", "mb", "mae", "r2"]
+    kwargs:
+      obs_var: "sea_surface_temperature"
+      mod_var: "TMP"
+      savename: "gcafs_ghrsst_sst_stats.md"
+
+plots:
+  sst_spatial:
+    input: "pair_gcafs_ghrsst"
+    type: "spatial_bias_scatter"
+    kwargs:
+      savename: "gcafs_ghrsst_sst_spatial.png"
+      title: "GCAFS vs GHRSST SST Bias"
+      col1: "sea_surface_temperature"
+      col2: "TMP"
+      cbar_kwargs:
+        label: "SST Bias (Model - Obs, K)"
+      lon_coord: "longitude"
+      lat_coord: "latitude"
+
+execution:
+  orchestrator: dask
+  dask_interface: hsn0
+  default_cluster: compute
+  clusters:
+    compute:
+      mode: allocation
+    service:
+      mode: local
+      workers: 1
+  allocation:
+    nodes: 1
+    ntasks_per_node: 4
+    cpus_per_task: 8
+    walltime: "00:30:00"
+    account: bil-fire3
+    partition: batch
+    slurm_cluster: c6
+    interface: hsn0
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python
+  prep_allocation:
+    cpus: 4
+    walltime: "01:00:00"
+    account: bil-fire3
+    partition: dtn_f5_f6
+    slurm_cluster: es
+    extra_directives:
+      - "--constraint=f6"
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python

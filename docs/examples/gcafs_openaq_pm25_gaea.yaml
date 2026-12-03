@@ -1,0 +1,131 @@
+# GCAFS surface PM2.5 vs OpenAQ (AirNow US sites) — feature 002 slice.
+# Scope (user directive): PM2.5 verification only, from the anonymous
+# OpenAQ AWS archive (openaq_aws reader; no API key needed).
+#
+# Model field: tot_pm25_param193 "Total Aerosol Particulate matter (fine)",
+# surface level (typeOfFirstFixedSurface=1), units µg m-3 — verified in
+# gcafs.t*z.master.f*.grib2. (The draft name "dustpm25" does not exist;
+# dust-only fine mass is du_pm25_param193 if a speciated check is wanted.)
+#
+# Stage 1 - PREP (DTN/login, network access):
+#   mdt prep docs/examples/gcafs_openaq_pm25_gaea.yaml
+# Stage 2 - COMPUTE (fixed allocation, network-isolated OK):
+#   mdt script docs/examples/gcafs_openaq_pm25_gaea.yaml -o run_analysis.slurm
+#   sbatch run_analysis.slurm
+
+data:
+  gcafs_pm25:
+    type: "gefs"
+    kwargs:
+      # LOCAL source: master files on shared GPFS (May 2026 cycles).
+      files: /gpfs/f6/bil-fire3/world-shared/Barry.Baker/gcafs/gcafs.2026050*/12/model/atmos/master/gcafs.t12z.master.f*.grib2
+      filters:
+        typeOfFirstFixedSurface: 1
+        shortName: "tot_pm25_param193"
+      sel:
+        lead_time: [0, 3, 6, 9, 12, 15, 18, 21]
+    # Local files -> icechunk virtual references (no data copy).
+    zarr_store:
+      enabled: true
+      backend: "icechunk"
+      icechunk_url: "./zarr_stores/gcafs_pm25_icechunk"
+      max_scan_attempts: 5
+      network_timeout: 300.0
+      max_concurrent_requests: 4
+
+  openaq_pm25:
+    type: "openaq_aws"
+    family: openaq            # registry: anonymous archive, point pairing,
+                              # requires >=1 selection key (explicit sites fastest)
+    options:
+      dates: ["2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04",
+              "2026-05-05", "2026-05-06", "2026-05-07"]
+      # US AirNow locations (CONUS; verified 2026-05-01 coverage).
+      siteid: ["1000", "1001", "1002", "1003", "1005", "1006", "1008", "1009"]
+      wide_fmt: true
+    # REMOTE source: prep materializes real local zarr
+    # (./zarr_stores/openaq_pm25_prep.zarr); compute never touches S3.
+
+prep:
+  store_dir: ./zarr_stores
+  summary_file: prep_summary_pm25.json
+
+pairing:
+  pair_gcafs_openaq:
+    source: "gcafs_pm25"
+    target: "openaq_pm25"
+    method: "bilinear"
+    kwargs:
+      time_tolerance: "90min"   # model 3-hourly leads vs hourly obs
+
+statistics:
+  pm25_stats:
+    input: "pair_gcafs_openaq"
+    metrics: ["rmse", "mb", "mae", "r2", "ioa_m", "fac2"]
+    kwargs:
+      obs_var: "pm25_ugm3"
+      mod_var: "tot_pm25_param193"
+      savename: "gcafs_openaq_pm25_stats.md"
+
+plots:
+  pm25_spatial:
+    input: "pair_gcafs_openaq"
+    type: "spatial_bias_scatter"
+    kwargs:
+      savename: "gcafs_openaq_pm25_spatial.png"
+      title: "GCAFS vs OpenAQ PM2.5 Bias"
+      col1: "pm25_ugm3"
+      col2: "tot_pm25_param193"
+      cbar_kwargs:
+        label: "PM2.5 Bias (Model - Obs, µg m-3)"
+      # Paired point data carries both longitude/lon aliases; pick explicitly.
+      lon_coord: "longitude"
+      lat_coord: "latitude"
+  pm25_scatter:
+    input: "pair_gcafs_openaq"
+    type: "scatter"
+    kwargs:
+      var1: "pm25_ugm3"
+      var2: "tot_pm25_param193"
+      savename: "gcafs_openaq_pm25_scatter.png"
+      title: "GCAFS vs OpenAQ PM2.5"
+      alpha: 0.7
+  pm25_timeseries:
+    input: "pair_gcafs_openaq"
+    type: "timeseriesstat"
+    kwargs:
+      var1: "pm25_ugm3"
+      var2: "tot_pm25_param193"
+      savename: "gcafs_openaq_pm25_timeseries.png"
+      title: "GCAFS vs OpenAQ PM2.5 Bias over Time"
+      freq: "3h"
+
+execution:
+  orchestrator: dask
+  dask_interface: hsn0
+  default_cluster: compute
+  clusters:
+    compute:
+      mode: allocation
+    service:
+      mode: local
+      workers: 1
+  allocation:
+    nodes: 1
+    ntasks_per_node: 4
+    cpus_per_task: 8
+    walltime: "00:30:00"
+    account: bil-fire3
+    partition: batch
+    slurm_cluster: c6
+    interface: hsn0
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python
+  prep_allocation:
+    cpus: 4
+    walltime: "01:00:00"
+    account: bil-fire3
+    partition: dtn_f5_f6
+    slurm_cluster: es
+    extra_directives:
+      - "--constraint=f6"   # dtn01-09 with /gpfs/f6 mounted
+    python: /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python
