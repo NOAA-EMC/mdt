@@ -113,7 +113,10 @@ def _task_call(node_data: Dict[str, Any], predecessors: list, outputs: Dict[str,
     if task_type == "combine_paired_data":
         paired_data_inputs = {}
         for source_pair_name in node_data.get("sources", []):
-            pred_node_id = f"pair_{source_pair_name}"
+            pred_node_id = next(
+                (parent for parent in predecessors if dag.nodes[parent]["name"] == source_pair_name),
+                f"pair_{source_pair_name}",
+            )
             if pred_node_id in outputs:
                 paired_data_inputs[source_pair_name] = outputs[pred_node_id]
             else:
@@ -217,6 +220,14 @@ class DaskEngine(Engine):
         allocation_mode = self._external_client is not None
 
         bounded_cfg = exec_cfg.get("bounded_run")
+        if any(attrs.get("forecast_lead") is not None for _, attrs in self.dag.nodes(data=True)):
+            from inspect import signature
+
+            from monet.util.combinetool import pair
+
+            if "time_match" not in signature(pair).parameters:
+                raise RuntimeError("Multi-lead verification requires the MONET forecast-lead-matching revision.")
+
         if bounded_cfg is not None and not allocation_mode:
             raise ValueError("Bounded execution requires the fixed allocation driver (python -m mdt.allocation).")
 

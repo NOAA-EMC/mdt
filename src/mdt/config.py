@@ -5,6 +5,7 @@ import logging
 import pathlib
 from typing import Any, Dict, Union, cast
 
+import pandas as pd
 import yaml
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,7 @@ class ConfigParser:
     def __init__(self, config_path: Union[str, pathlib.Path]):
         self.config_path = pathlib.Path(config_path)
         self.config: Dict[str, Any] = self._load_yaml()
+        self.forecast_leads: dict[str, tuple[int, ...]] = {}
         self._validate_config()
 
     def _load_yaml(self) -> Dict[str, Any]:
@@ -195,7 +197,13 @@ class ConfigParser:
                     raise ValueError(f"Configuration validation failed: Data source '{name}' is missing the required 'type' field.")
                 if "kwargs" in details and details["kwargs"] is not None and not isinstance(details["kwargs"], dict):
                     raise ValueError(f"Configuration validation failed: data.{name}.kwargs must be a mapping.")
-                time_axis = (details.get("kwargs") or {}).get("time_axis")
+                kwargs = details.get("kwargs") or {}
+                if "forecast_manifest" in kwargs:
+                    manifest = kwargs["forecast_manifest"]
+                    if not isinstance(manifest, str) or not manifest.strip():
+                        raise ValueError(f"data.{name}.kwargs.forecast_manifest must be a non-empty filesystem path.")
+                    kwargs["forecast_manifest"] = str((self.config_path.parent / pathlib.Path(manifest).expanduser()).resolve())
+                time_axis = kwargs.get("time_axis")
                 if time_axis is not None:
                     if not isinstance(time_axis, dict):
                         raise ValueError(f"Configuration validation failed: data.{name}.kwargs.time_axis must be a mapping.")
@@ -217,6 +225,11 @@ class ConfigParser:
                         )
                     enabled = zarr_store.get("enabled", False)
                     if enabled:
+                        if "forecast_manifest" in kwargs:
+                            raise ValueError(
+                                f"data.{name}.kwargs.forecast_manifest requires materializing the data under prep.store_dir. "
+                                f"Disable data.{name}.zarr_store.enabled."
+                            )
                         backend = zarr_store.get("backend", "kerchunk_json")
                         if backend not in VALID_ZARR_BACKENDS:
                             raise ValueError(
@@ -252,6 +265,8 @@ class ConfigParser:
                     raise ValueError(f"Configuration validation failed: pairing.{name}.sources must be a non-empty list of dataset names.")
                 if "kwargs" in details and details["kwargs"] is not None and not isinstance(details["kwargs"], dict):
                     raise ValueError(f"Configuration validation failed: pairing.{name}.kwargs must be a mapping.")
+                if "forecast_leads" in details:
+                    self.forecast_leads[name] = self._validate_forecast_leads(name, details, bounded_cfg)
 
         if "combine" in self.config:
             for name, details in self.config["combine"].items():
@@ -324,6 +339,44 @@ class ConfigParser:
                     )
 
         self._validate_region_masking()
+
+    @staticmethod
+    def _validate_forecast_leads(name: str, details: dict, bounded_cfg: Any) -> tuple[int, ...]:
+        path = f"pairing.{name}"
+        if bounded_cfg is None:
+            raise ValueError(f"{path}.forecast_leads requires execution.bounded_run.")
+        values = details["forecast_leads"]
+        if not isinstance(values, list) or not values:
+            raise ValueError(f"{path}.forecast_leads must be a non-empty list of duration strings.")
+
+        leads: dict[int, str] = {}
+        for value in values:
+            try:
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError
+                duration = pd.Timedelta(value)
+                if pd.isna(duration) or duration < pd.Timedelta(0):
+                    raise ValueError
+                seconds = int(duration.as_unit("s", round_ok=False).asm8.astype("int64"))
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise ValueError(f"{path}.forecast_leads requires nonnegative duration strings in whole seconds, got {value!r}.") from exc
+            if seconds in leads:
+                raise ValueError(f"{path}.forecast_leads has duplicate lead durations {leads[seconds]!r} and {value!r}.")
+            leads[seconds] = value
+
+        kwargs = details.get("kwargs") or {}
+        tolerance = kwargs.get("time_tolerance")
+        try:
+            if tolerance is None:
+                raise ValueError
+            duration = pd.Timedelta(tolerance)
+            if pd.isna(duration) or duration < pd.Timedelta(0):
+                raise ValueError
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError(f"{path}.forecast_leads requires an explicit finite nonnegative kwargs.time_tolerance.") from exc
+        if kwargs.get("interp_time"):
+            raise ValueError(f"{path}.forecast_leads uses nearest time matching and is incompatible with kwargs.interp_time.")
+        return tuple(leads)
 
     def _validate_families(self) -> None:
         """Registry-driven per-family validation (feature 002, contracts/config.md §2).

@@ -244,12 +244,20 @@ def pair_data(
 
         # Use the unified monet.pair interface
         # Preserve xarray inputs through pairing to maintain Aero Protocol laziness.
+        delegated_time_match = kwargs.get("time_match") is not None
+        if delegated_time_match:
+            kwargs["time_tolerance"] = time_tolerance
         paired_data = monet.util.combinetool.pair(source_xr, target_data, method=method, **kwargs)
         paired_data = to_xarray(paired_data)
         backend_close = getattr(paired_data, "_close", None)
         paired_data = _harmonize_spatial_coordinates(paired_data)
 
-        if time_tolerance is not None:
+        if delegated_time_match:
+            summary = paired_data.attrs.get("monet_time_match")
+            if not isinstance(summary, str):
+                raise ValueError("Multi-lead pairing requires MONET forecast time matching metadata.")
+            paired_data.attrs["mdt_pairing"] = summary
+        elif time_tolerance is not None:
             model_time_index = pd.DatetimeIndex(source_xr["time"].values) if "time" in source_xr.coords else pd.DatetimeIndex([])
             paired_data = _apply_time_tolerance(paired_data, model_time_index, time_tolerance, name)
 

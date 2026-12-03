@@ -1,9 +1,10 @@
+import json
 import logging
 import operator
 import os
 import threading
 from collections.abc import Hashable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator
 
@@ -359,6 +360,129 @@ def _time_delta(step: xr.DataArray) -> xr.DataArray:
     return xr.DataArray(values, dims=step.dims, coords=step.coords)
 
 
+def _annotate_netcdf_forecast(ds: xr.Dataset, path: Path, reference: np.datetime64, policy: dict[str, Any]) -> xr.Dataset:
+    """Attach one initialization to the decoded valid times in a file."""
+    valid_name = _time_role(ds, policy.get("valid_time"), "time") or "time"
+    valid = ds.get(valid_name)
+    if (
+        valid is None
+        or valid.dtype.kind != "M"
+        or valid.ndim > 1
+        or not valid.size
+        or valid.attrs.get("standard_name") in {"forecast_reference_time", "forecast_period"}
+    ):
+        raise ValueError(f"NetCDF file '{path}' requires a scalar or one-dimensional CF-decoded valid time for forecast_manifest.")
+    times = np.atleast_1d(valid.values)
+    if np.isnat(times).any():
+        raise ValueError(f"NetCDF file '{path}' has missing valid times.")
+    leads = times - reference
+    if (leads < np.timedelta64(0, "s")).any():
+        raise ValueError(f"NetCDF file '{path}' contains a valid time before its forecast initialization.")
+
+    references = np.full(times.shape, reference)
+    roles = (
+        ("forecast_reference_time", "forecast_reference_time", {"reference_time"}, references),
+        ("lead_time", "forecast_period", {"forecast_period"}, leads),
+    )
+    for canonical, standard_name, aliases, expected in roles:
+        configured = policy.get(canonical) or []
+        aliases.update([configured] if isinstance(configured, str) else configured)
+        aliases.add(canonical)
+        for variable, value in ds.variables.items():
+            if variable not in aliases and value.attrs.get("standard_name") != standard_name:
+                continue
+            try:
+                actual = _time_delta(ds[variable]).values if canonical == "lead_time" else value.values
+                matches = value.dims in ((), valid.dims) and bool(np.all(actual == expected))
+            except (TypeError, ValueError):
+                matches = False
+            if not matches:
+                raise ValueError(f"NetCDF file '{path}' has forecast metadata conflicting with forecast_manifest in '{variable}'.")
+
+    attrs = dict(valid.attrs)
+    if not valid.dims and "time" not in ds.dims:
+        if valid_name == "time":
+            ds = ds.drop_vars("time")
+        ds = ds.expand_dims(time=times)
+    elif valid.dims and valid.dims != ("time",):
+        if "time" in ds.dims:
+            raise ValueError(f"NetCDF file '{path}' has an ambiguous valid-time dimension.")
+        ds = ds.rename_dims({valid.dims[0]: "time"})
+    if ds.sizes.get("time") != len(times):
+        raise ValueError(f"NetCDF file '{path}' has an ambiguous valid-time dimension.")
+
+    # Replace equivalent source aliases with one canonical representation so
+    # scalar aliases cannot conflict when neighboring cycles are concatenated.
+    redundant = {
+        variable
+        for canonical, standard_name, aliases, _ in roles
+        for variable, value in ds.variables.items()
+        if variable != canonical and (variable in aliases or value.attrs.get("standard_name") == standard_name)
+    }
+    ds = ds.drop_vars(redundant)
+    return ds.assign_coords(
+        time=("time", times, attrs),
+        valid_time=("time", times, {**attrs, "standard_name": "time"}),
+        forecast_reference_time=("time", references, {"standard_name": "forecast_reference_time"}),
+        lead_time=("time", leads, {"standard_name": "forecast_period"}),
+    )
+
+
+def _load_netcdf_forecast(name: str, kwargs: dict[str, Any], policy: dict[str, Any]) -> xr.Dataset:
+    """Read a workflow's local CF NetCDF inputs and concatenate forecast samples."""
+    manifest = Path(kwargs["forecast_manifest"]).expanduser().absolute()
+    try:
+        entries = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Dataset '{name}': cannot read forecast_manifest '{manifest}': {exc}") from exc
+    if not isinstance(entries, dict):
+        raise ValueError(f"Dataset '{name}': forecast_manifest must map local file paths to forecast metadata.")
+
+    references: dict[Path, np.datetime64] = {}
+    for filename, metadata in entries.items():
+        path = (manifest.parent / Path(filename).expanduser()).resolve()
+        raw_reference = metadata.get("forecast_reference_time") if isinstance(metadata, dict) else None
+        try:
+            timestamp = pd.Timestamp(raw_reference) if isinstance(raw_reference, str) else pd.NaT
+            if pd.isna(timestamp) or timestamp.tzinfo is None or timestamp.utcoffset() != pd.Timedelta(0):
+                raise ValueError("expected UTC timezone")
+            reference = timestamp.tz_localize(None).to_datetime64()
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Dataset '{name}': forecast_manifest entry '{filename}' requires a UTC forecast_reference_time.") from exc
+        if path in references and references[path] != reference:
+            raise ValueError(f"Dataset '{name}': forecast_manifest has conflicting entries for '{path}'.")
+        references[path] = reference
+
+    files = kwargs.get("files")
+    if not files:
+        raise ValueError(f"Dataset '{name}': forecast_manifest requires local NetCDF paths in 'files'.")
+    patterns = [files] if isinstance(files, (str, os.PathLike)) else files
+    paths: set[Path] = set()
+    for pattern in patterns:
+        pattern_path = Path(pattern).expanduser()
+        root = Path(pattern_path.anchor or ".")
+        relative = pattern_path.relative_to(root) if pattern_path.is_absolute() else pattern_path
+        matches = {path.resolve() for path in root.glob(str(relative)) if path.is_file()}
+        if not matches:
+            raise FileNotFoundError(f"Dataset '{name}': forecast_manifest found no local NetCDF files matching {pattern!r}.")
+        paths.update(matches)
+    missing = sorted(paths - references.keys())
+    if missing:
+        raise ValueError(f"Dataset '{name}': forecast_manifest '{manifest}' has no entry for '{missing[0]}'.")
+
+    open_kwargs = {key: kwargs[key] for key in ("engine", "chunks") if key in kwargs}
+    if open_kwargs.get("chunks") is None:
+        open_kwargs["chunks"] = {}
+    with ExitStack() as stack:
+        datasets = []
+        for path in sorted(paths):
+            source = stack.enter_context(xr.open_dataset(path, decode_times=True, **open_kwargs))
+            datasets.append(_annotate_netcdf_forecast(source, path, references[path], policy))
+        ds = xr.concat(datasets, dim="time", data_vars="minimal", coords="minimal", compat="override", join="exact")
+        ds.set_close(stack.pop_all().close)
+    return ds
+
+
 def _promote_time_coordinate(loaded_obj: xr.Dataset, name: str, policy: Dict[str, Any] | None = None) -> xr.Dataset:
     """Normalize declared/CF-described forecast coordinates for pairing.
 
@@ -590,11 +714,13 @@ def load_data(
     family_name = kwargs.pop("family", None)
     # FR-024: CERES-class radiation has no monetio reader; user-provided
     # gridded files load through a generic, validated xarray path.
-    if dataset_type == "ceres_local" and not kwargs.get("existing_zarr", False):
+    use_forecast_manifest = kwargs.get("forecast_manifest") is not None and not kwargs.get("existing_zarr", False)
+    if dataset_type == "ceres_local" and not kwargs.get("existing_zarr", False) and not use_forecast_manifest:
         ds = _load_generic_gridded(name, kwargs)
         ds = update_history(ds, f"Loaded '{name}' via generic gridded ingestion (ceres_local).")
         return ds
-    kwargs = _expand_local_grib_files(kwargs, dataset_type, name)
+    if not use_forecast_manifest:
+        kwargs = _expand_local_grib_files(kwargs, dataset_type, name)
     time_axis_policy = kwargs.pop("time_axis", None)
     if time_axis_policy is not None and not isinstance(time_axis_policy, dict):
         raise ValueError(f"Dataset '{name}': time_axis must be a mapping of forecast coordinate roles to variable names.")
@@ -606,7 +732,7 @@ def load_data(
     # Direct existing-store loads never call the reader, so probing its
     # signature here would needlessly import/register it (and, under a mocked
     # monetio in tests, leave a stale registry entry that later collides).
-    if not kwargs.get("existing_zarr", False) and _reader_accepts_as_xarray(dataset_type):
+    if not kwargs.get("existing_zarr", False) and not use_forecast_manifest and _reader_accepts_as_xarray(dataset_type):
         kwargs["as_xarray"] = True
 
     # Extract optional isel / sel dictionary for general dimension subsetting
@@ -765,7 +891,7 @@ def load_data(
     icechunk_url_check = kwargs.get("icechunk_url") or kwargs.get("icechunk_repo", "")
     store_path_check = kwargs.get("store_path", f"./zarr_stores/{name}/") if not is_icechunk_check else ""
 
-    if not kwargs.get("existing_zarr", False):
+    if not kwargs.get("existing_zarr", False) and not use_forecast_manifest:
         auto_use_existing = False
         if is_icechunk_check and icechunk_url_check and not icechunk_url_check.startswith("s3://"):
             icechunk_path = Path(icechunk_url_check)
@@ -1005,6 +1131,17 @@ def load_data(
 
             loaded = apply_family_conventions(loaded, get_family(str(family_name)))
         return loaded
+
+    if use_forecast_manifest:
+        manifest_ds = _load_netcdf_forecast(name, kwargs, time_axis_policy or {})
+        try:
+            result = _finalize(update_history(manifest_ds, f"Loaded '{name}' using forecast_manifest '{kwargs['forecast_manifest']}'."))
+        except Exception:
+            manifest_ds.close()
+            raise
+        if result is not manifest_ds:
+            result.set_close(manifest_ds.close)
+        return result
 
     # 2. Attempt VirtualiZarr Loading if enabled
     use_virtualizarr = kwargs.get("use_virtualizarr", False) or kwargs.get("use_icechunk", False)

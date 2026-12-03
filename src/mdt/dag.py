@@ -3,6 +3,8 @@ from typing import TYPE_CHECKING, Any
 
 import networkx as nx
 
+from mdt.forecast_graph import expand_forecast_leads
+
 if TYPE_CHECKING:
     from mdt.config import ConfigParser
 
@@ -54,6 +56,7 @@ class DAGBuilder:
         if not nx.is_directed_acyclic_graph(self.graph):
             raise ValueError("The generated task graph contains cycles and is not a valid DAG.")
 
+        self.graph = expand_forecast_leads(self.graph)
         logger.info(f"Built task graph with {self.graph.number_of_nodes()} nodes and {self.graph.number_of_edges()} edges.")
         return self.graph
 
@@ -146,6 +149,7 @@ class DAGBuilder:
                 or details.get("existing", False)
                 or details.get("bypass_load", False)
                 or kwargs.get("files")
+                or kwargs.get("forecast_manifest")
                 or self._cache_covers_request(kwargs)
             )
             logger.debug(f"Adding data node: {node_id} (type={dataset_type}, cluster={target_cluster}, retrieval={retrieval})")
@@ -374,6 +378,8 @@ class DAGBuilder:
                 "target_name": resolved_target,
                 "model_dim": details.get("model_dim", "model"),
             }
+            if "forecast_leads" in details:
+                node_attrs["forecast_leads"] = self.config.forecast_leads[name]
             if mask:
                 node_attrs["mask"] = mask
             # FR-024: pairing against a substitute reference records the role
@@ -515,7 +521,6 @@ class DAGBuilder:
                 target_parents.append(str(parent))
             if unresolved or not target_parents:
                 continue
-            target_parent = target_parents[0]
 
             target_cluster = details.get("cluster", default_cluster)
             kwargs = dict(details.get("kwargs") or {})

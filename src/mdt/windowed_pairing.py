@@ -7,6 +7,7 @@ import json
 import logging
 import shutil
 from collections import defaultdict
+from dataclasses import dataclass
 from itertools import zip_longest
 from pathlib import Path
 from tempfile import mkdtemp
@@ -16,6 +17,7 @@ from uuid import uuid4
 
 import dask
 import networkx as nx
+import numpy as np
 import pandas as pd
 import xarray as xr
 from dask.utils import parse_bytes
@@ -43,11 +45,53 @@ def _time_index(data: xr.Dataset) -> pd.DatetimeIndex:
     return index
 
 
-def _read_inputs(task: Callable[..., Any], kwargs: dict[str, Any]) -> tuple[pd.DatetimeIndex, bool]:
-    data = task(**kwargs)
-    index = _time_index(data)
-    moving = any("time" in data[coord].dims for coord in ("lat", "lon", "latitude", "longitude") if coord in data)
-    return index, moving
+@dataclass(frozen=True)
+class ForecastIndex:
+    """Only time coordinates needed to plan lead-specific windows."""
+
+    valid: pd.DatetimeIndex
+    lead: pd.TimedeltaIndex
+
+
+def _forecast_index(data: xr.Dataset) -> ForecastIndex:
+    from mdt.tasks.data import _time_delta
+
+    valid = _time_index(data)
+    clue = "Supply forecast time coordinates or a forecast_manifest when preparing local NetCDF data."
+    if not {"forecast_reference_time", "lead_time"} <= set(data.coords):
+        raise ValueError(f"Multi-lead pairing needs forecast_reference_time and lead_time. {clue}")
+    ref = data["forecast_reference_time"]
+    lead = data["lead_time"]
+    for coord in (ref, lead):
+        if coord.dims not in ((), ("time",)):
+            raise ValueError(f"Multi-lead coordinate {coord.name!r} must be scalar or indexed by time.")
+    if ref.dtype.kind != "M":
+        raise ValueError(f"Multi-lead pairing requires decoded datetime forecast_reference_time. {clue}")
+    reference = pd.DatetimeIndex(np.broadcast_to(ref.values, valid.shape))
+    periods = pd.TimedeltaIndex(np.broadcast_to(_time_delta(lead).values, valid.shape))
+    if reference.hasnans or periods.hasnans or (periods < pd.Timedelta(0)).any():
+        raise ValueError("Multi-lead pairing requires nonmissing initializations and nonnegative leads.")
+    if not (reference + periods == valid).all():
+        raise ValueError("Forecast initialization plus lead does not equal the model valid time.")
+    return ForecastIndex(valid, periods)
+
+
+def _select_forecast_lead(index: ForecastIndex, seconds: int) -> np.ndarray:
+    indices = np.flatnonzero(index.lead == pd.Timedelta(seconds=seconds))
+    if not len(indices):
+        raise ValueError(f"Requested forecast lead {seconds}s is missing from the prepared input.")
+    times = index.valid[indices]
+    if not times.is_unique:
+        raise ValueError(f"Forecast lead {seconds}s contains duplicate valid times.")
+    return indices[np.argsort(times, kind="stable")]
+
+
+def _read_inputs(task: Callable[..., Any], kwargs: dict[str, Any], forecast: bool) -> tuple[pd.DatetimeIndex, bool, ForecastIndex | None]:
+    with _worker_lock, dask.config.set(scheduler="synchronous"):
+        with task(**kwargs) as data:
+            index = _time_index(data)
+            moving = any("time" in data[coord].dims for coord in ("lat", "lon", "latitude", "longitude") if coord in data)
+            return index, moving, _forecast_index(data) if forecast else None
 
 
 def prepare_window(
@@ -57,9 +101,21 @@ def prepare_window(
     stop: pd.Timestamp,
     tolerance: pd.Timedelta,
     attempt: Path,
+    forecast_positions: np.ndarray | None = None,
 ) -> Any:
     """Construct a delayed Zarr write for observations owned by one window."""
     source, target = kwargs["source_data"], kwargs["target_data"]
+    if forecast_positions is not None:
+        from mdt.tasks.data import _time_delta
+
+        source = source.isel(time=forecast_positions)
+        reference = source["forecast_reference_time"]
+        if not reference.dims:
+            reference = reference.broadcast_like(source["time"])
+        lead = _time_delta(source["lead_time"])
+        if not lead.dims:
+            lead = lead.broadcast_like(source["time"])
+        source = source.assign_coords(forecast_reference_time=("time", reference.values), lead_time=("time", lead.values))
     obs_time = _time_index(target)
     model_time = _time_index(source)
     if not model_time.is_unique or not model_time.is_monotonic_increasing or model_time.empty:
@@ -72,6 +128,8 @@ def prepare_window(
     right = min(len(model_time), model_time.searchsorted(times.max() + tolerance, side="right") + 1)
     source = source.isel(time=slice(left, right))
     options = {**kwargs.get("kwargs", {}), "materialize": False}
+    if forecast_positions is not None:
+        options["time_match"] = "nearest"
     with _worker_lock, dask.config.set(scheduler="synchronous"):
         paired = pair(**{**kwargs, "source_data": source, "target_data": target, "kwargs": options})
         if not isinstance(paired, xr.Dataset):
@@ -95,13 +153,16 @@ def _open_windows(*paths: str) -> xr.Dataset:
     combined = xr.concat(datasets, dim="time", data_vars="minimal", coords="minimal", compat="equals", join="exact")
     provenance = [json.loads(ds.attrs["mdt_pairing"]) for ds in datasets if "mdt_pairing" in ds.attrs]
     if provenance:
-        combined.attrs["mdt_pairing"] = json.dumps(
+        summary = json.dumps(
             {
                 **provenance[0],
                 "n_paired": sum(item["n_paired"] for item in provenance),
                 "excluded": {"out_of_time_tolerance": sum(item["excluded"]["out_of_time_tolerance"] for item in provenance)},
             }
         )
+        combined.attrs["mdt_pairing"] = summary
+        if "monet_time_match" in combined.attrs:
+            combined.attrs["monet_time_match"] = summary
     return cast(xr.Dataset, combined)
 
 
@@ -125,10 +186,11 @@ def _prepare_owned_window(
     stop: pd.Timestamp,
     tolerance: pd.Timedelta,
     attempt: Path,
+    forecast_positions: np.ndarray | None,
 ) -> tuple[Any, str | None]:
     from distributed import get_worker
 
-    write = prepare_window(pair, kwargs, start, stop, tolerance, attempt)
+    write = prepare_window(pair, kwargs, start, stop, tolerance, attempt, forecast_positions)
     owner = get_worker().address if str(attempt) in _window_owners else None
     return write, owner
 
@@ -249,6 +311,7 @@ def _supports_lazy_statistics(kwargs: dict[str, Any]) -> bool:
             "savename",
             "model_dim",
             "input_variables",
+            "include_sample_count",
         }
     )
 
@@ -275,18 +338,19 @@ def execute_windowed(
     run_id = uuid4().hex
     budget = parse_bytes(worker_memory_limit)
     graph = dag.copy()
-    indexes: dict[str, tuple[pd.DatetimeIndex, bool]] = {}
-    by_pair: dict[str, list[tuple[str, Any, Any, Checkpoint, pd.Timedelta]]] = defaultdict(list)
+    indexes: dict[tuple[str, bool], tuple[pd.DatetimeIndex, bool, ForecastIndex | None]] = {}
+    by_pair: dict[str, list[tuple[str, Any, Any, Checkpoint, pd.Timedelta, np.ndarray | None]]] = defaultdict(list)
 
-    def metadata(node: str) -> tuple[pd.DatetimeIndex, bool]:
-        if node not in indexes:
+    def metadata(node: str, forecast: bool = False) -> tuple[pd.DatetimeIndex, bool, ForecastIndex | None]:
+        lookup = (node, forecast)
+        if lookup not in indexes:
             task, kwargs = task_call(dag.nodes[node], [], {}, dag)
-            future = client.submit(_read_inputs, task, kwargs, pure=False)
+            future = client.submit(_read_inputs, task, kwargs, forecast, pure=False)
             try:
-                indexes[node] = future.result()
+                indexes[lookup] = future.result()
             finally:
                 future.release()
-        return indexes[node]
+        return indexes[lookup]
 
     for node, attrs in dag.nodes(data=True):
         if attrs["task_type"] != "pair_data":
@@ -305,12 +369,22 @@ def execute_windowed(
         target = next(parent for parent in parents if dag.nodes[parent]["name"] == attrs["target_name"])
         source = next(parent for parent in parents if parent != target)
         identity = [_input_identity(dag.nodes[parent]) for parent in parents]
-        model_time, _ = metadata(source)
-        obs_time, moving = metadata(target)
-        if model_time.empty or not model_time.is_unique or not model_time.is_monotonic_increasing:
-            raise ValueError(f"Bounded pairing {node!r} requires increasing unique model valid times; select a single forecast lead.")
-        if not moving and not options.get("interp_time"):
-            raise ValueError(f"Bounded pairing {node!r} requires interp_time for observations on a fixed grid.")
+        lead = attrs.get("forecast_lead")
+        model_time, _, forecast_index = metadata(source, forecast=lead is not None)
+        obs_time, moving, _ = metadata(target)
+        positions = None
+        if lead is not None:
+            if moving or options.get("interp_time"):
+                raise ValueError(f"Multi-lead pairing {node!r} requires fixed stations and nearest temporal matching.")
+            if forecast_index is None:
+                raise RuntimeError("Forecast metadata was not loaded for a lead-scoped pairing.")
+            positions = _select_forecast_lead(forecast_index, lead)
+            model_time = model_time[positions]
+        else:
+            if model_time.empty or not model_time.is_unique or not model_time.is_monotonic_increasing:
+                raise ValueError(f"Bounded pairing {node!r} requires increasing unique model valid times; select a single forecast lead.")
+            if not moving and not options.get("interp_time"):
+                raise ValueError(f"Bounded pairing {node!r} requires interp_time for observations on a fixed grid.")
         windows = observation_windows(obs_time, limits.window_days)
         if not windows:
             raise ValueError(f"Bounded pairing {node!r} has no observation times.")
@@ -318,8 +392,14 @@ def execute_windowed(
         graph.nodes[node]["task_type"] = "open_windows"
         for i, (start, stop) in enumerate(windows):
             key = f"{node}/window/{i}"
-            checkpoint = Checkpoint.for_inputs(root, ["observation-window-v1", __version__, node, attrs, identity, start, stop])
-            by_pair[node].append((key, start, stop, checkpoint, tolerance))
+            matcher = "observation-window-v1" if lead is None else "monet-nearest-lead-v1"
+            checkpoint = Checkpoint.for_inputs(root, [matcher, __version__, node, attrs, identity, start, stop])
+            window_positions = None
+            if positions is not None:
+                left = max(0, model_time.searchsorted(start - tolerance, side="left") - 1)
+                right = min(len(model_time), model_time.searchsorted(stop + tolerance, side="right") + 1)
+                window_positions = positions[left:right]
+            by_pair[node].append((key, start, stop, checkpoint, tolerance, window_positions))
 
     if not by_pair:
         raise ValueError("execution.bounded_run requires at least one supported pairing.")
@@ -330,8 +410,16 @@ def execute_windowed(
         for node, entry in zip(by_pair, column, strict=True):
             if entry is None:
                 continue
-            key, start, stop, checkpoint, tolerance = entry
-            graph.add_node(key, task_type="pair_window", pairing=node, window=(start, stop), checkpoint=checkpoint, tolerance=tolerance)
+            key, start, stop, checkpoint, tolerance, positions = entry
+            graph.add_node(
+                key,
+                task_type="pair_window",
+                pairing=node,
+                window=(start, stop),
+                checkpoint=checkpoint,
+                tolerance=tolerance,
+                forecast_positions=positions,
+            )
             graph.add_edges_from((parent, key) for parent in dag.predecessors(node))
             graph.add_edge(key, node)
 
@@ -339,6 +427,7 @@ def execute_windowed(
     owners: dict[str, str | None] = {}
     outstanding: dict[str, str] = {}
     stats_pending: set[str] = set()
+    skipped: set[str] = set()
     exports: dict[str, tuple[Path, Path, bool]] = {}
     workers = client.scheduler_info(n_workers=-1)["workers"]
     worker_slot = {WORKER_SLOT: 1} if workers and all(w.get("resources", {}).get(WORKER_SLOT, 0) >= 1 for w in workers.values()) else None
@@ -347,9 +436,25 @@ def execute_windowed(
         attrs = graph.nodes[node]
         key = f"mdt-{run_id}-{node}"
         kind = attrs["task_type"]
+        if any(parent in skipped for parent in graph.predecessors(node)):
+            skipped.add(node)
+            logger.info("Skipping %s because a lead-scoped input has no matches.", node)
+            return client.submit(type(None), key=key)
         if kind == "open_windows":
             by_key = dict(zip(graph.predecessors(node), parents, strict=True))
-            return client.submit(_open_windows, *(by_key[entry[0]] for entry in by_pair[node]), key=key)
+            paths = [by_key[entry[0]] for entry in by_pair[node]]
+            if attrs.get("forecast_lead") is not None:
+                # Only store paths cross the driver. Check time dimension sizes
+                # from lightweight metadata before launching consumers.
+                count = 0
+                for path in client.gather(paths):
+                    with xr.open_zarr(Path(path) / "data.zarr", chunks=None, create_default_indexes=False) as ds:
+                        count += ds.sizes["time"]
+                if count == 0:
+                    skipped.add(node)
+                    logger.info("%s: 0 observation time rows matched; skipping its outputs.", node)
+                    return client.submit(type(None), key=key)
+            return client.submit(_open_windows, *paths, key=key)
         if kind == "pair_window":
             checkpoint = attrs["checkpoint"]
             existing = checkpoint.open()
@@ -362,9 +467,21 @@ def execute_windowed(
             pairing = attrs["pairing"]
             parent_ids = list(graph.predecessors(node))
             task, kwargs = task_call(dag.nodes[pairing], parent_ids, dict(zip(parent_ids, parents, strict=True)), dag)
-            return client.submit(_prepare_owned_window, task, kwargs, *attrs["window"], attrs["tolerance"], attempt, key=key, resources=worker_slot)
+            return client.submit(
+                _prepare_owned_window,
+                task,
+                kwargs,
+                *attrs["window"],
+                attrs["tolerance"],
+                attempt,
+                attrs["forecast_positions"],
+                key=key,
+                resources=worker_slot,
+            )
         parent_ids = list(graph.predecessors(node))
         task, kwargs = task_call(attrs, parent_ids, dict(zip(parent_ids, parents, strict=True)), graph)
+        if kind == "compute_statistics" and attrs.get("forecast_lead") is not None:
+            kwargs["kwargs"] = {**kwargs["kwargs"], "include_sample_count": True}
         if kind == "compute_statistics" and _supports_lazy_statistics(kwargs):
             stats_pending.add(node)
             return client.submit(_statistics_graph, task, kwargs, key=key, resources=worker_slot)
@@ -424,4 +541,4 @@ def execute_windowed(
             except Exception:
                 logger.warning("Could not close unfinished pairing windows", exc_info=True)
     logger.info("Bounded run peak concurrency: %s", peaks)
-    return {node: results[node] for node in dag}
+    return {node: "skipped" if node in skipped else results[node] for node in dag}

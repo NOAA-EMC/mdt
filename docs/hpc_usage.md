@@ -197,3 +197,91 @@ allow one export at a time. The driver publishes the result after the write
 completes. Object-valued data that needs normalization and other save
 backends still use the guarded worker path. A saved plot with no downstream
 consumer releases its Matplotlib figures after rendering.
+
+### Verify multiple GFS forecast leads
+
+The [two-lead GFS/ISH-Lite pilot](examples/gfs_ish_lite_gaea_forecast_leads.yaml)
+requests +0 h and +24 h forecasts. Under the pairing, set `forecast_leads`
+to unique, nonnegative duration strings in whole seconds and set
+`kwargs.time_tolerance` to a finite, nonnegative duration. Select the same
+leads in the model reader. MDT uses nearest-time matching with the requested
+nearest or bilinear spatial method. The pairing requires one deterministic
+forecast dataset and one fixed-station observation dataset. Omit
+`interp_time` for this pairing. The lead pilot requires MONET's
+`pair(..., time_match="nearest")` API. Until the upstream change is published
+and pinned in MDT's lockfile, install the matching MONET source checkout
+into the pilot Python environment after syncing MDT's dependencies:
+
+```bash
+uv pip install --python /path/to/pilot/python --no-deps /path/to/monet-checkout
+```
+
+Prep preserves each forecast's initialization, lead, and valid time. Valid
+times may coincide across leads, and each lead needs unique valid times.
+The exported pairs use observation time as their index and include
+`matched_forecast_reference_time`, `matched_forecast_lead_time`,
+`matched_forecast_valid_time`, and `forecast_time_offset`. The offset is the
+matched forecast valid time minus the observation time. A match exactly at the
+tolerance is accepted. Rows outside the tolerance are counted in the
+`mdt_pairing` dataset attribute. The statistics CSV's `n` counts finite
+forecast/observation samples over the metric dimensions, including each valid
+station separately. Missing station values can reduce `n` without changing
+the number of matched time rows.
+
+Each lead gets its own checkpoints and explicitly named products. For example,
+the pilot writes `gfs_ish_lead_stats__lead-0s.csv` and
+`gfs_ish_lead_stats__lead-86400s.csv`, with the same suffixes on the plots and
+paired Zarr exports. All leads share the same allocation and stage limits.
+The bounded-run log reports the observed peak pairing concurrency.
+
+Set the account, node-local spill directory, shared output and checkpoint
+paths, and per-worker memory limit in a copy of the pilot. From a data-access
+node, prepare the inputs and generate the compute script.
+
+```bash
+mdt prep gfs_ish_lite_gaea_forecast_leads.yaml
+mdt script gfs_ish_lite_gaea_forecast_leads.yaml --stage compute -o run_forecast_leads.slurm
+sbatch run_forecast_leads.slurm
+```
+
+For the first Gaea validation, compare each lead's matched records, timing
+provenance, time-row exclusions, sample count, RMSE and mean bias against a
+whole-period MONET run for that lead with the same tolerance. Repeat the
+compute stage with the same inputs, pairing options and checkpoint directory
+to check reuse. To compare two allocation sizes, use separate checkpoint
+directories for the first run at each size. Record the node and worker
+counts, peak worker and node RSS, Dask spill, and elapsed walltime alongside
+each comparison. The allocation values in the example are starting settings.
+The [single-lead pilot](examples/gfs_ish_lite_gaea_bounded.yaml) remains available.
+
+#### Prepare local NetCDF forecasts with missing initialization metadata
+
+If each file has CF-decodable valid times but omits the forecast initialization,
+supply one UTC initialization per file in a JSON manifest. This example
+assumes the YAML is next to the `input/` directory and the manifest is
+`input/forecast_manifest.json`.
+
+```json
+{
+  "gfs_20230806_00.nc": {"forecast_reference_time": "2023-08-06T00:00:00Z"},
+  "gfs_20230807_00.nc": {"forecast_reference_time": "2023-08-07T00:00:00Z"}
+}
+```
+
+```yaml
+data:
+  gfs_model:
+    type: gfs
+    kwargs:
+      files: [input/gfs_20230806_00.nc, input/gfs_20230807_00.nc]
+      forecast_manifest: input/forecast_manifest.json
+```
+
+The manifest setting resolves relative to the YAML file. File keys in the
+manifest resolve relative to the manifest itself or can be absolute paths.
+Resolve the YAML's `files` from the launch directory or use absolute paths.
+During prep, MDT derives each record's lead from the decoded valid time and
+manifest initialization and writes all three coordinates to the prepared
+store. Keep the manifest readable by the run driver for cache validation and
+re-run prep after editing it. During compute, workers read the prepared
+store rather than opening the original NetCDF files.

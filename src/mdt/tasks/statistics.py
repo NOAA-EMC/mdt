@@ -3,6 +3,7 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Union, cast
 
+import numpy as np
 import pandas as pd
 import xarray as xr
 
@@ -220,6 +221,13 @@ def _compute_single(
             raise ValueError(f"Unknown monet_stats metric(s): {', '.join(missing)}")
 
         results = {}
+        if kwargs.get("include_sample_count") and isinstance(input_data, xr.Dataset):
+            obs_name = kwargs.get("obs_var", "obs")
+            mod_name = kwargs.get("mod_var", "mod")
+            obs, mod = input_data[obs_name], input_data[mod_name]
+            valid = np.isfinite(obs) & np.isfinite(mod)
+            results["n"] = valid.sum()
+            input_data = input_data.assign({obs_name: obs.where(valid), mod_name: mod.where(valid)})
         for metric_name, metric_func in resolved_metrics:
             logger.debug("Processing metric: %s", metric_name)
 
@@ -405,6 +413,7 @@ def _execute_metric(
         "dim",
         "savename",
         "allow_unweighted_fallback",
+        "include_sample_count",
         "region_mask_name",
         "regions",
         "group_by",

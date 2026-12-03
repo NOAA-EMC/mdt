@@ -44,7 +44,15 @@ def manifest_path_for(store_path: str) -> Path:
 
 def config_fingerprint(dataset_type: str, kwargs: Dict[str, Any]) -> str:
     """SHA-256 of the normalized reader type + kwargs (config-drift detection)."""
-    payload = json.dumps({"type": dataset_type, "kwargs": kwargs}, sort_keys=True, default=str)
+    inputs = {"type": dataset_type, "kwargs": kwargs}
+    if kwargs.get("forecast_manifest") is not None:
+        manifest = Path(kwargs["forecast_manifest"]).expanduser().absolute()
+        try:
+            digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise OSError(f"Cannot fingerprint forecast_manifest '{manifest}': {exc}") from exc
+        inputs["forecast_manifest"] = {"path": str(manifest), "sha256": digest}
+    payload = json.dumps(inputs, sort_keys=True, default=str)
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
@@ -427,7 +435,11 @@ def run_prep(config: "ConfigParser", force: bool = False) -> List[Dict[str, Any]
             results.append({"dataset": name, "status": "cached", "store_path": target_store, "reason": f"substitute alias of '{substitute}'"})
             continue
         store_path, backend = store_for_dataset(config, name)
-        fingerprint = dataset_fingerprint(config, name)
+        try:
+            fingerprint = dataset_fingerprint(config, name)
+        except OSError as exc:
+            results.append({"dataset": name, "status": "failed", "store_path": store_path, "error": str(exc)})
+            continue
         requested = requested_dates_for(dict(config.data[name].get("kwargs") or {}))
         manifest = PrepManifest.load_for_store(store_path)
         if not force and manifest is not None and manifest.covers(fingerprint, requested):
@@ -509,7 +521,11 @@ def check_caches(config: "ConfigParser", dag: "nx.DiGraph") -> None:
             continue
         name = attrs["name"]
         store_path, _backend = store_for_dataset(config, name)
-        fingerprint = dataset_fingerprint(config, name)
+        try:
+            fingerprint = dataset_fingerprint(config, name)
+        except OSError as exc:
+            problems.append(f"{name}: {exc}")
+            continue
         requested = requested_dates_for(dict(config.data[name].get("kwargs") or {}))
         manifest = PrepManifest.load_for_store(store_path)
         if manifest is None:
