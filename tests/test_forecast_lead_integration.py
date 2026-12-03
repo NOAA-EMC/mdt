@@ -3,7 +3,6 @@
 import ast
 import json
 import logging
-from inspect import signature
 
 import numpy as np
 import pandas as pd
@@ -19,7 +18,6 @@ from mdt.dask_engine import DaskEngine
 from mdt.prep import PrepManifest, dataset_fingerprint, run_prep, store_for_dataset
 
 
-@pytest.mark.skipif("time_match" not in signature(pair).parameters, reason="Requires the MONET forecast lead matching revision.")
 @pytest.mark.parametrize("source", ["zarr", "icechunk", "netcdf_manifest", "empty_lead"])
 def test_bounded_forecast_leads_match_independent_whole_period_pairings(tmp_path, monkeypatch, caplog, source):
     """Match each lead independently through the bounded Dask workflow."""
