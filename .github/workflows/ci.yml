@@ -29,6 +29,7 @@ jobs:
           environment-name: mdt
           create-args: >-
             python=3.12
+            grib2io=2.9.0
             c-compiler
             cxx-compiler
             fortran-compiler
@@ -66,6 +67,7 @@ jobs:
           environment-name: mdt
           create-args: >-
             python=${{ matrix.python-version }}
+            grib2io=2.9.0
             c-compiler
             cxx-compiler
             fortran-compiler
