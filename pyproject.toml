@@ -19,6 +19,7 @@ dependencies = [
     "numpy",
     "aiohttp",
     "requests",
+    "s3fs",
     "ujson",
     "monetio[icechunk] @ git+https://github.com/bbakernoaa/monetio.git@547c89b6e5896a3598f7afc0a2ebb2b449e1280a",
     "monet @ git+https://github.com/bbakernoaa/monet.git@39c7e5f2a3bf4e501b9b1e57d5171208c6820810",
