@@ -35,7 +35,7 @@ examples = [
     "mdt[dask]",
     "grib2io",
     "monet[regions] @ git+https://github.com/noaa-oar-arl/monet.git@v3",
-    "monetio[cloud] @ git+https://github.com/noaa-oar-arl/monetio.git@v1",
+    "monetio[cloud,icechunk] @ git+https://github.com/noaa-oar-arl/monetio.git@v1",
 ]
 docs = ["zensical"]
 dev = ["ruff", "pytest", "pytest-mock", "hypothesis", "pytest-cov", "mypy", "types-PyYAML", "types-networkx", "pandas-stubs"]
