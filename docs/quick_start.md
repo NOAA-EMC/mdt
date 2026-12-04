@@ -12,7 +12,7 @@ cd mdt
 uv sync --active --frozen --extra prefect --extra examples --inexact
 ```
 
-`--active` uses the activated environment; `--inexact` retains packages installed by Mamba. The lockfile records exact Python dependency revisions. Building AXIS requires a C++ compiler and MPI development headers; use your site's supported toolchain on an HPC system. MDT uses the grib2io portable-install branch, which builds its GRIB libraries when needed. The source build also requires curl, zlib headers, and network access.
+`--active` uses the activated environment; `--inexact` retains packages installed by Mamba. The lockfile records exact Python dependency revisions. Building AXIS requires a C++ compiler and MPI development headers; use your site's supported toolchain on an HPC system. MDT uses the grib2io portable-install branch, which builds its GRIB libraries when needed. The source build also requires curl and network access.
 
 The `examples` extra adds distributed Dask, GRIB2, regional masks, and cloud storage support. The `prefect` extra supplies the default workflow runner. Add `--extra dev` for development or `--extra docs` to build the documentation. ecFlow bindings and the client must be supplied separately by the operational environment.
 

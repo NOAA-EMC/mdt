@@ -1796,7 +1796,7 @@ wheels = [
 [[package]]
 name = "grib2io"
 version = "2.9.0"
-source = { git = "https://github.com/bbakernoaa/grib2io.git?rev=portable-install#2dacd7371adab92dfef3832daf695852ac7d60de" }
+source = { git = "https://github.com/bbakernoaa/grib2io.git?rev=portable-install#6030c068a5faaf98ce0464782b8467cb135180fd" }
 dependencies = [
     { name = "numpy" },
     { name = "pyproj" },
