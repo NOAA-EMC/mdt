@@ -33,7 +33,7 @@ dask = ["dask[distributed]", "dask-jobqueue", "zarr>=3", "icechunk>=1.1,<2"]
 cubed = ["cubed", "cubed-xarray"]
 examples = [
     "mdt[dask]",
-    "grib2io",
+    "grib2io @ git+https://github.com/bbakernoaa/grib2io.git@portable-install",
     "monet[regions] @ git+https://github.com/noaa-oar-arl/monet.git@v3",
     "monetio[cloud,icechunk] @ git+https://github.com/noaa-oar-arl/monetio.git@v1",
 ]

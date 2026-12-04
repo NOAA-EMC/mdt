@@ -18,7 +18,7 @@ MDT requires Python 3.11+. We recommend using a Conda/Mamba environment.
 
 ```bash
 # Create and activate environment
-mamba create -n mdt -c conda-forge python=3.11 uv grib2io c-compiler cxx-compiler fortran-compiler mpich proj
+mamba create -n mdt -c conda-forge python=3.11 uv c-compiler cxx-compiler fortran-compiler mpich proj
 mamba activate mdt
 
 # Install MDT using the committed lockfile
