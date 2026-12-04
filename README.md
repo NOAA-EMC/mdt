@@ -20,16 +20,16 @@ MDT requires Python 3.11+. We recommend using a Conda/Mamba environment.
 
 ```bash
 # Create and activate environment
-mamba create -n mdt -c conda-forge python=3.11 uv c-compiler cxx-compiler fortran-compiler mpich proj
+mamba create -n mdt -c conda-forge python=3.11 uv grib2io c-compiler cxx-compiler fortran-compiler mpich proj
 mamba activate mdt
 
 # Install MDT with tested dependencies from the committed lockfile
 git clone https://github.com/NOAA-EMC/mdt.git
 cd mdt
-uv sync --active --frozen --extra prefect --extra dask --inexact
+uv sync --active --frozen --extra prefect --extra examples --inexact
 ```
 
-The base install (`pip install -e .`) includes MDT's core dependencies. Add `prefect` for the Prefect runner and `dask` for local distributed or HPC execution; add `--extra dev` to the locked installation command in a development environment. MDT does not publish an `ecflow` extra. ecFlow Python bindings and the client are supplied by the operational environment where the ecFlow server runs.
+The base install (`pip install -e .`) includes MDT's core dependencies. Add `prefect` for the Prefect runner and `examples` for distributed execution, GRIB2, and cloud data access. The `dask` extra is also available independently; add `--extra dev` for development or `--extra docs` to build the documentation. MDT does not publish an `ecflow` extra. ecFlow Python bindings and the client are supplied by the operational environment where the ecFlow server runs.
 
 ## Quick Start
 
@@ -67,6 +67,6 @@ For more detailed information, please visit our [official documentation](https:/
 The locked `uv sync` command reproduces the tested dependency set. `--active`
 uses the activated Conda environment and `--inexact` retains site-installed packages.
 Building MONET’s interpolation dependencies requires C, C++, and Fortran compilers and MPI development headers. On HPC, use the site’s supported MPI toolchain. Ordinary
-`pip install -e ".[prefect,dask]"` uses the declared MONET sources but does not
+`pip install -e ".[prefect,examples]"` uses the declared MONET sources but does not
 reproduce the dependency revisions in the lockfile. For ecFlow execution, install `ecflow` from
 Conda Forge in the operational environment; MDT does not install its bindings.

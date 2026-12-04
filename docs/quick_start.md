@@ -8,16 +8,16 @@ MDT requires Python 3.11+ and several components from the MONET ecosystem. For t
 
 ```bash
 # Create and activate environment
-mamba create -n mdt -c conda-forge python=3.11 uv c-compiler cxx-compiler fortran-compiler mpich proj
+mamba create -n mdt -c conda-forge python=3.11 uv grib2io c-compiler cxx-compiler fortran-compiler mpich proj
 mamba activate mdt
 
 # Install MDT with tested dependencies from the committed lockfile
 git clone https://github.com/NOAA-EMC/mdt.git
 cd mdt
-uv sync --active --frozen --extra prefect --extra dask --inexact
+uv sync --active --frozen --extra prefect --extra examples --inexact
 ```
 
-For development, add `--extra dev` to the `uv sync` command. MDT's `prefect` and `dask` extras provide the respective optional runtime packages. MDT does not publish an `ecflow` extra: ecFlow Python bindings and the client are provided by the operational environment.
+The `examples` extra includes the Dask distributed runner, GRIB2 support through `grib2io`, MONET's regional mask dependencies, and MONETIO's cloud storage dependencies for S3, GCS, and ERA5. Installing `grib2io` with Conda supplies its native GRIB libraries; a pip source build needs those libraries and headers separately. The `prefect` extra provides the Prefect runner. For development, add `--extra dev`; use `--extra docs` to install Zensical for building the documentation. MDT does not publish an `ecflow` extra: ecFlow Python bindings and the client are provided by the operational environment. Some examples also require site-specific paths, accessible data, credentials, or an HPC scheduler.
 
 The default local pairing mode is `serial`. Set `execution.pairing_mode: concurrent` to run independent pairing tasks in parallel.
 
@@ -86,6 +86,6 @@ MDT will automatically load the data, pair the model output to the observation l
 The locked `uv sync` command reproduces the tested dependency set. `--active`
 uses the activated Conda environment and `--inexact` retains site-installed packages.
 Building MONET’s interpolation dependencies requires C, C++, and Fortran compilers and MPI development headers. On HPC, use the site’s supported MPI toolchain. Ordinary
-`pip install -e ".[prefect,dask]"` uses the declared MONET sources but does not
+`pip install -e ".[prefect,examples]"` uses the declared MONET sources but does not
 reproduce the dependency revisions in the lockfile. For ecFlow execution, install `ecflow` from
 Conda Forge in the operational environment; MDT does not install its bindings.

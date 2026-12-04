@@ -165,7 +165,7 @@ uv run --active --frozen --all-extras --inexact pytest tests/
 ```
 
 The lockfile records immutable Git revisions for the MONET dependencies. MDT
-pins MONET v3 in `pyproject.toml`; MONET in turn pins AXIS. When updating these
+tracks MONET v3 and AXIS develop in `pyproject.toml`. When updating these
 dependencies, refresh `uv.lock` and commit it with any manifest changes after testing. CI uses the same frozen lockfile.
 The lightweight lint job installs only the locked `lint` dependency group.
 
