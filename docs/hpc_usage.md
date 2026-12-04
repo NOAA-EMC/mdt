@@ -30,13 +30,13 @@ MDT provides built-in Dask Jobqueue profiles. These values are starting defaults
 | **Hercules** | `hercules` | SLURM | 80 | 250GB |
 | **Gaea** | `gaea` | SLURM | 36 | 120GB |
 | **Ursa** | `ursa` | SLURM | 36 | 120GB |
-| **WCOSS2** | `wcoss2` | PBS | 128 | 256GB |
+
+PBS and WCOSS2 are not currently supported.
 
 ### Generic Schedulers
 
 If you are on a platform not listed above, you can use generic scheduler modes:
 *   `slurm`
-*   `pbs`
 *   `lsf`
 
 ## Customizing Cluster Parameters

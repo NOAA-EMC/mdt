@@ -64,7 +64,7 @@ MDT supports different workflow paths through its Engine abstraction. The two pr
 
 The Prefect path is optimized for dynamic, pythonic workflows and scales using Dask.
 
-1.  **Dask Cluster Initialization**: MDT starts a central Dask scheduler. If HPC profiles are requested, it manually submits worker jobs to the batch system (SLURM/PBS) that connect back to this central scheduler.
+1.  **Dask Cluster Initialization**: MDT starts a central Dask scheduler. For HPC profiles, it submits worker jobs to the batch system, and the workers connect to the scheduler. PBS is not currently supported.
 2.  **Resource Tagging**: Tasks are submitted to Prefect with Dask resource annotations (e.g., `resources={'COMPUTE': 1}`). This ensures tasks run on the appropriate hardware (e.g., download tasks on service nodes, heavy math on compute nodes).
 3.  **Lazy Execution**: Prefect manages the task futures, and Dask handles the actual distributed computation.
 

@@ -27,7 +27,7 @@ When you run MDT with a configuration file, it automatically builds a dependency
 MDT supports Prefect, Dask, and ecFlow orchestrators. Prefect is the default. Depending on the selected engine and cluster configuration, workflows can run locally or on an HPC cluster:
 
 *   **Local:** Use local CPU cores for processing.
-*   **Dask (SLURM/PBS/LSF):** Scale out to multiple nodes on an HPC cluster.
+*   **Dask (SLURM/LSF):** Scale out to multiple nodes on an HPC cluster. PBS is not currently supported.
 
 Dask can execute supported operations lazily across workers. Available memory, data access, and scheduler configuration affect performance.
 
