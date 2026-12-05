@@ -42,9 +42,9 @@ Site=TEST
 Latitude=40.0, Longitude=-105.0, Elevation=1500.0
 Version 3
 
-Date(dd:mm:yyyy),Time(hh:mm:ss),Site_Latitude(Degrees),Site_Longitude(Degrees),Site_Elevation(m),AOD_550nm
-01:01:2023,00:00:00,40.0,-105.0,1500.0,0.1
-01:01:2023,01:00:00,40.0,-105.0,1500.0,0.2
+AERONET_Site,Date(dd:mm:yyyy),Time(hh:mm:ss),Site_Latitude(Degrees),Site_Longitude(Degrees),Site_Elevation(m),AOD_550nm
+TEST,01:01:2023,00:00:00,40.0,-105.0,1500.0,0.1
+TEST,01:01:2023,01:00:00,40.0,-105.0,1500.0,0.2
 """
     with open(aeronet_fn, "w") as f:
         f.write(content)
@@ -76,22 +76,14 @@ def test_merra2_icap_aeronet_full_workflow(sample_data_files, mocker):
 
     # 2. Pairing Tasks
     # Mock resampling while testing the surrounding pairing and task logic.
-    mock_regridder_obj = MagicMock()
+    def mock_resample(source, target, **kwargs):
+        # Replace only the spatial grid. MONET matches model times afterward.
+        spatial_dims = [dim for dim in source.dims if dim not in {"time", "valid_time"}]
+        sample = source.isel(dict.fromkeys(spatial_dims, 0), drop=True)
+        return sample.expand_dims(node=target.node)
 
-    def mock_regridder_apply(ds):
-        # Return a dataset with the model variable at the observation nodes
-        # This simulates the output of a successful regrid to point sites
-        varname = list(ds.data_vars)[0]
-        nodes = ds_obs.sizes["node"]
-        res = xr.Dataset(
-            {varname: (("node"), np.random.rand(nodes))},
-            coords={"node": ds_obs.node, "time": ds_obs.time},
-        )
-        return res
-
-    mock_regridder_obj.side_effect = mock_regridder_apply
-
-    mocker.patch("monet.util.resample.resample", side_effect=lambda source, *_args, **_kwargs: mock_regridder_obj(source))
+    mocker.patch("monet.accessors.base.has_axis", True)
+    mocker.patch("monet.util.resample.resample", side_effect=mock_resample)
 
     # Call pair_data which now uses monet.util.combinetool.pair
     pair_icap = pair_data("p_icap", "nearest", ds_icap, ds_obs, {"merge": True})

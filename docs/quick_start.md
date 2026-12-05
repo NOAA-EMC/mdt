@@ -1,91 +1,36 @@
-# Quick Start Guide
+# Quick start
 
-This guide will help you set up and run your first MDT verification workflow.
+Install MDT, then create a configuration for your data. MDT requires Python 3.11 or newer. The commands below use Mamba and install the dependencies for the documented examples, including `grib2io` for GRIB2 data.
 
-## Installation
-
-MDT requires Python 3.11+ and several components from the MONET ecosystem. For the best experience, we recommend using a Conda or Mamba environment.
+## Install
 
 ```bash
-# Create and activate environment
 mamba create -n mdt -c conda-forge python=3.11 uv c-compiler cxx-compiler fortran-compiler mpich proj
 mamba activate mdt
-
-# Install MDT with tested dependencies from the committed lockfile
 git clone https://github.com/NOAA-EMC/mdt.git
 cd mdt
-uv sync --active --frozen --extra prefect --extra dask --inexact
+uv sync --active --frozen --extra prefect --extra examples --inexact
 ```
 
-For development, add `--extra dev` to the `uv sync` command. MDT's `prefect` and `dask` extras provide the respective optional runtime packages. MDT does not publish an `ecflow` extra: ecFlow Python bindings and the client are provided by the operational environment.
+`--active` uses the activated environment; `--inexact` retains packages installed by Mamba. The lockfile records exact Python dependency revisions. Building AXIS requires a C++ compiler and MPI development headers; use your site's supported toolchain on an HPC system. MDT uses the grib2io portable-install branch, which builds its GRIB libraries when needed. The source build also requires curl and network access.
 
-The default local pairing mode is `serial`. Set `execution.pairing_mode: concurrent` to run independent pairing tasks in parallel.
+The `examples` extra adds distributed Dask, GRIB2, regional masks, and cloud storage support. The `prefect` extra supplies the default workflow runner. Add `--extra dev` for development or `--extra docs` to build the documentation. ecFlow bindings and the client must be supplied separately by the operational environment.
 
-## Running MDT
+## Configure and run
 
-MDT is configured via a YAML file. You can use the `mdt` CLI to generate templates, validate configurations, and run workflows.
+Generate a starting file:
 
 ```bash
-# 1. Generate a template configuration:
 mdt template -o my_config.yaml
+```
 
-# 2. Validate your configuration:
+Edit `my_config.yaml` to use your data sources, paths, variables, and output names. The generated file contains placeholder paths and variables; it is not ready to run unchanged. Then validate and run it:
+
+```bash
 mdt validate my_config.yaml
-
-# 3. Run the workflow:
 mdt run my_config.yaml
 ```
 
-## A Minimal Working Example
+Validation checks the configuration and task references and reports data-access readiness. A successful validation does not guarantee that data or credentials will be available at run time. See [workflow examples](examples.md) for complete configurations to adapt and the [YAML reference](yaml_format.md) for available options.
 
-Create a file named `simple_eval.yaml` with the following content (adjust paths as needed):
-
-```yaml
-data:
-  my_model:
-    type: "merra2"
-    kwargs:
-      dates: "2023-01-01"
-      product: "inst1_2d_asm_Nx"
-
-  my_obs:
-    type: "aeronet"
-    kwargs:
-      dates: "2023-01-01"
-
-pairing:
-  eval_pair:
-    source: "my_model"
-    target: "my_obs"
-    method: "nearest"
-
-statistics:
-  basic_stats:
-    input: "eval_pair"
-    metrics: ["rmse", "mb", "corr"]
-    kwargs:
-      obs_var: "aod_550nm"
-      mod_var: "AOD"
-
-plots:
-  spatial_eval:
-    input: "eval_pair"
-    type: "spatial"
-    kwargs:
-      savename: "merra2_vs_aeronet.png"
-```
-
-Then run it:
-
-```bash
-mdt run simple_eval.yaml
-```
-
-MDT will automatically load the data, pair the model output to the observation locations, compute the requested statistics, and save a spatial plot.
-
-The locked `uv sync` command reproduces the tested dependency set. `--active`
-uses the activated Conda environment and `--inexact` retains site-installed packages.
-Building MONET’s interpolation dependencies requires C, C++, and Fortran compilers and MPI development headers. On HPC, use the site’s supported MPI toolchain. Ordinary
-`pip install -e ".[prefect,dask]"` uses the declared MONET sources but does not
-reproduce the dependency revisions in the lockfile. For ecFlow execution, install `ecflow` from
-Conda Forge in the operational environment; MDT does not install its bindings.
+The default orchestrator is Prefect, and local pairing runs serially by default. Set `execution.pairing_mode: concurrent` to allow independent pairing tasks to run in parallel. For fixed allocations, scheduling, and data staging, see [HPC usage](hpc_usage.md).

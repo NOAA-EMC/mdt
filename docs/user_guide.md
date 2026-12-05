@@ -24,12 +24,12 @@ When you run MDT with a configuration file, it automatically builds a dependency
 
 ## Scalability and HPC Support
 
-MDT is built on **Prefect**, which provides a robust engine for task scheduling and monitoring. For large-scale verification tasks, MDT supports multiple execution clusters:
+MDT supports Prefect, Dask, and ecFlow orchestrators. Prefect is the default. Depending on the selected engine and cluster configuration, workflows can run locally or on an HPC cluster:
 
 *   **Local:** Use local CPU cores for processing.
-*   **Dask (SLURM/PBS/LSF):** Scale out to multiple nodes on an HPC cluster.
+*   **Dask (SLURM/LSF):** Scale out to multiple nodes on an HPC cluster. PBS is not currently supported.
 
-MDT's backend-agnostic design ensures that it can efficiently handle "big data" using **Dask** without requiring manual code changes.
+Dask can execute supported operations lazily across workers. Available memory, data access, and scheduler configuration affect performance.
 
 ## Statistical weights
 

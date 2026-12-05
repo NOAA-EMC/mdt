@@ -1,6 +1,8 @@
 # HPC Usage Guide
 
-MDT is designed to scale from local workstations to high-performance computing (HPC) clusters. It integrates with `dask-jobqueue` to automatically manage job submission and worker lifecycle on various NOAA platforms.
+MDT supports two HPC execution patterns: Dask Jobqueue can submit worker jobs as needed, or a generated Slurm script can run the scheduler, client, and workers inside a fixed allocation. The fixed-allocation workflow also supports a separate data-preparation stage.
+
+Install the `examples` extra as described in the [quick start](quick_start.md). Before submitting a job, copy an example configuration and set your account, scheduler options, Python executable, data paths, shared storage, and network interface. Confirm current resource limits and queue settings with your site. Generated scripts contain absolute paths to the configuration and the Python executable; both must be accessible on the allocated nodes.
 
 ## Execution Configuration
 
@@ -18,7 +20,7 @@ execution:
 
 ### Supported NOAA Platforms
 
-MDT provides built-in profiles for major NOAA RDHPCS and production platforms. Specifying one of these in the `mode` field will automatically apply optimized defaults for that system.
+MDT provides built-in Dask Jobqueue profiles. These values are starting defaults per worker job, not site guarantees; check and override them for your allocation.
 
 | Platform | `mode` | Scheduler | Default Cores | Default Memory |
 | :--- | :--- | :--- | :--- | :--- |
@@ -28,13 +30,13 @@ MDT provides built-in profiles for major NOAA RDHPCS and production platforms. S
 | **Hercules** | `hercules` | SLURM | 80 | 250GB |
 | **Gaea** | `gaea` | SLURM | 36 | 120GB |
 | **Ursa** | `ursa` | SLURM | 36 | 120GB |
-| **WCOSS2** | `wcoss2` | PBS | 128 | 256GB |
+
+PBS and WCOSS2 are not currently supported.
 
 ### Generic Schedulers
 
 If you are on a platform not listed above, you can use generic scheduler modes:
 *   `slurm`
-*   `pbs`
 *   `lsf`
 
 ## Customizing Cluster Parameters
@@ -71,19 +73,19 @@ pairing:
     method: "regrid"
 ```
 
-If no `cluster` is specified for a task, it uses the `default_cluster` defined in the `execution` section.
+If no `cluster` is specified for an analysis task, it uses the `default_cluster` in `execution`. Data-loading tasks default to the service cluster; specify `cluster` explicitly when needed.
 
 ## Gaea C6 Data Transfer Nodes (DTNs)
 
-See `docs/examples/gefs_aeronet_gaea_dtn.yaml` for a complete working example. Key platform specifics:
+See [the Gaea DTN example](examples/gefs_aeronet_gaea_dtn.yaml) for a configuration to adapt. Its account, paths and scheduler settings are site-specific. In the environment used for that example:
 
 - DTNs are reached through the SLURM federation cluster `es`, partition `dtn_f5_f6`, QoS `dtn`. Use `job_extra_directives: ["-M es", "--qos=dtn", "--constraint=f6"]` to land on the DTNs with `/gpfs/f6` mounted.
-- The `dtn` QoS allows at most **4 CPUs per job** (`MaxTRESPerJob`) and 50 CPUs per user (`MaxTRESPU`). Larger jobs pend forever with `QOSMaxCpuPerJobLimit` and deadlock the workflow. Scale by submitting more small worker jobs (`workers: N` with `cores: 4`), not bigger ones.
-- Set `execution.dask_interface: "hsn0"` so the scheduler advertises the Slingshot HSN address. The default front-end network (`fen`) does not carry arbitrary TCP ports between login nodes and DTNs, so workers time out connecting to the scheduler without this.
+- The `dtn` QoS had a 4-CPU per-job limit and a 50-CPU per-user limit. Check current limits before submitting; oversized jobs can remain pending. Use multiple small worker jobs (`workers: N` with `cores: 4`) when permitted.
+- `execution.dask_interface: "hsn0"` selects the Slingshot interface for scheduler and worker communication. Confirm that the interface is present and reachable on your launch and worker nodes.
 
 ## Two-Stage Workflow: Prep + Fixed Allocation
 
-For NOAA-style fixed compute allocations (a set block of nodes/CPUs, often network-isolated), MDT supports a two-stage path. Complete example: `docs/examples/gefs_aeronet_gaea_prep.yaml`.
+For fixed compute allocations, prepare data on a node with access to the sources, then run the analysis on allocated nodes. Start with [the Gaea prep example](examples/gefs_aeronet_gaea_prep.yaml). Its model and observation dates differ; choose overlapping data and update its paths and allocation settings for your run.
 
 ### Stage 1 — Prepare data (`mdt prep`)
 
@@ -104,10 +106,10 @@ sbatch run_prep.slurm
 - Executes only the data-retrieval/preparation stages; pairing, statistics and plots never run here.
 - **Storage policy**: remote sources (S3/web) are downloaded and materialized as real local zarr data — the compute stage never touches the remote source. Local sources (files already on shared storage) use icechunk *virtual references* (byte-range pointers, no copy) when a `zarr_store` with `backend: icechunk` is configured.
 - Persists every dataset with a completeness manifest (`<store>.mdt-prep.json`).
-- Local-file icechunk references require the monetio fix from branch `fix/local-file-icechunk-containers` (bbakernoaa/monetio, PR pending); until it lands upstream, `scripts/patch_monetio_local_icechunk.py` applies the same change to an installed monetio.
+- Local-file Icechunk references require the source files to remain accessible and unchanged on the compute nodes. The `examples` extra includes MONETIO's Icechunk and VirtualiZarr dependencies.
 - Idempotent: complete stores covering the requested dates are reused (`cached`); `--force` re-retrieves everything.
 - Interrupt-safe: an interrupted store stays `incomplete` and is re-prepared on the next run, never served as a complete cache.
-- Prep runs on local Dask workers at the launch point regardless of the configured compute clusters. On Gaea DTNs, remember the `dtn` QoS 4-CPU-per-job cap when launching prep itself as a batch job.
+- By default, prep uses local Dask workers at the launch point rather than the configured compute clusters. Check the DTN QoS limits when running prep as a batch job.
 
 ### Stage 2 — Compute inside a fixed allocation
 
@@ -118,18 +120,20 @@ mdt script docs/examples/gefs_aeronet_gaea_prep.yaml --stage compute -o run_anal
 sbatch run_analysis.slurm
 ```
 
-Sizing: the Gaea example requests one full C6 node — `ntasks_per_node: 48`,
-`cpus_per_task: 4` → 46 Dask worker processes (tasks 0/1 are scheduler/client).
-Prefer many small workers over few large ones (one GIL per process). Scale out
-with `nodes: N`; only constraint is total tasks ≥ 3.
+The Gaea example requests one C6 node with `ntasks_per_node: 48` and
+`cpus_per_task: 4`: 46 tasks run workers and two run the scheduler and client.
+Adjust worker count and memory for your data and allocation. The total task
+count must be at least three.
 
 The script requests the resources in `execution.allocation` and runs `srun -n <ntasks> python -m mdt.allocation <config>`. Inside the allocation, dask-jobqueue's **SLURMRunner** bootstraps the whole workload: task 0 = Dask scheduler, task 1 = client (executes the DAG), remaining tasks = workers — coordinated through a `scheduler-<jobid>.json` file on shared storage. **Zero additional batch jobs are submitted**, and all loads are served from the prepared stores; a missing/incomplete store fails fast with a message naming the dataset and pointing back to `mdt prep`.
 
-Interactive smoke test on Gaea C6:
+For an interactive smoke test, set your account and Python executable, request an allocation using your site's current partition, then launch from within it:
 
 ```bash
-salloc -M c6 -p batch -A bil-fire3 -N 1 --ntasks=4 --cpus-per-task=8 -t 00:30:00
-srun -n 4 /gpfs/f6/bil-fire3/world-shared/python/envs/mdt/bin/python \
+account=your_project
+mdt_python=/path/to/mdt/env/bin/python
+salloc -M c6 -p batch -A "$account" -N 1 --ntasks=4 --cpus-per-task=8 -t 00:30:00
+srun -n 4 "$mdt_python" \
      -m mdt.allocation docs/examples/gefs_aeronet_gaea_prep.yaml
 ```
 
@@ -148,7 +152,7 @@ export PREFECT_HOME=/tmp/prefect-mdt-$USER
 mdt run workflow.yaml
 ```
 
-If the default database is already corrupted, move `~/.prefect/prefect.db*` aside; Prefect recreates it on the next run.
+If the default database is already corrupted, stop the processes using it and back it up before moving it aside. Prefect creates a new database on the next run; prior state remains in the backup.
 
 ### Bounded, lazy verification in a fixed allocation
 
@@ -208,13 +212,8 @@ leads in the model reader. MDT uses nearest-time matching with the requested
 nearest or bilinear spatial method. The pairing requires one deterministic
 forecast dataset and one fixed-station observation dataset. Omit
 `interp_time` for this pairing. The lead pilot requires MONET's
-`pair(..., time_match="nearest")` API. Until the upstream change is published
-and pinned in MDT's lockfile, install the matching MONET source checkout
-into the pilot Python environment after syncing MDT's dependencies:
-
-```bash
-uv pip install --python /path/to/pilot/python --no-deps /path/to/monet-checkout
-```
+`pair(..., time_match="nearest")` API, present in the MONET revision recorded
+in MDT's lockfile.
 
 Prep preserves each forecast's initialization, lead, and valid time. Valid
 times may coincide across leads, and each lead needs unique valid times.

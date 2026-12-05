@@ -1,5 +1,8 @@
 # Two-stage GEFS + GCAFS vs AERONET workflow for Gaea C6 fixed allocations
 # (feature 001-prep-fixed-allocation).
+# Adapt the account, Python path, working directory, and local input paths.
+# The GEFS/AERONET dates below differ from the GCAFS paths; choose overlapping
+# data before using this file for a model comparison.
 #
 # Stage 1 - PREP (run where data access exists, e.g. a DTN or login node):
 #   mdt prep docs/examples/gefs_aeronet_gaea_prep.yaml
