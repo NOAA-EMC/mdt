@@ -29,7 +29,14 @@ mdt = "mdt.cli:main"
 
 [project.optional-dependencies]
 prefect = ["prefect>=3.0.0", "prefect-dask"]
-dask = ["dask[distributed]", "dask-jobqueue", "zarr>=3", "icechunk>=1.1,<2"]
+dask = [
+    "dask[distributed]",
+    "dask-jobqueue",
+    "bokeh>=3.1,<3.10",
+    "zarr>=3",
+    "icechunk>=1.1,<2; python_version < '3.12'",
+    "icechunk>=2.4.1,<3; python_version >= '3.12'",
+]
 cubed = ["cubed", "cubed-xarray"]
 examples = [
     "mdt[dask]",
