@@ -2,9 +2,27 @@ from typing import ClassVar
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 import xarray as xr
 
 from mdt.tasks.plotting import _generate_static_plot
+
+
+@pytest.mark.parametrize("plot_type", ["spatial", "spatial_bias_scatter", "spatial_contour"])
+@pytest.mark.parametrize("resolution", ["10m", "110m", None])
+@patch("mdt.tasks.plotting._find_plot_class")
+def test_spatial_resolution_is_applied_at_construction(mock_find_plot_class, plot_type, resolution):
+    """Map features must use the requested scale before plot() is called."""
+    plot_class = mock_find_plot_class.return_value
+    kwargs = {"savename": None, "auto_title": False}
+    if resolution is not None:
+        kwargs["resolution"] = resolution
+
+    _generate_static_plot("map", plot_type, xr.Dataset(), kwargs)
+
+    expected = {} if resolution is None else {"resolution": resolution}
+    assert plot_class.call_args.kwargs == expected
+    plot_class.return_value.plot.assert_called_once_with()
 
 
 class DummyProfilePlot:

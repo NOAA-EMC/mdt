@@ -204,6 +204,9 @@ def _promote_constructor_kwargs(
     plot_type: str, constructor_kwargs: Dict[str, Any], plot_kwargs: Dict[str, Any]
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     """Move plot-type-specific options from plot() kwargs into constructor kwargs."""
+    if plot_type.lower() in _FACET_PLOT_TYPES and "resolution" in plot_kwargs:
+        constructor_kwargs["resolution"] = plot_kwargs.pop("resolution")
+
     if plot_type.lower() == "spatial_bias_scatter":
         if "cbar_label" in plot_kwargs and "cbar_label" not in constructor_kwargs:
             constructor_kwargs["cbar_label"] = plot_kwargs.pop("cbar_label")

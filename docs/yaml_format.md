@@ -208,6 +208,13 @@ plots:
       savename: "cmaq_map.png"
 ```
 
+For static spatial plots (`spatial`, `spatial_bias_scatter`, and
+`spatial_contour`), set `kwargs.resolution` to `"110m"`, `"50m"` (the
+MONET-plots default), or `"10m"` to select the Natural Earth map scale.
+MDT passes this option to the plot constructor so initial map features use
+the requested scale. The matching shapefiles must be available locally
+when running without network access.
+
 ### Aggregate verification figures
 
 These five types are built by `mdt.tasks.verification_plots`: MDT assembles the
