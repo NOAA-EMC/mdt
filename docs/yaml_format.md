@@ -215,6 +215,12 @@ MDT passes this option to the plot constructor so initial map features use
 the requested scale. The matching shapefiles must be available locally
 when running without network access.
 
+For these static spatial plots, `kwargs.states: true` draws internal
+state/province boundaries using `admin_1_states_provinces_lines`, rather
+than polygon outlines that duplicate coastlines. A mapping customizes the
+line appearance, for example `states: {edgecolor: gray, linewidth: 0.5}`.
+The boundary-line shapefile at the selected resolution must also be staged.
+
 ### Aggregate verification figures
 
 These five types are built by `mdt.tasks.verification_plots`: MDT assembles the
