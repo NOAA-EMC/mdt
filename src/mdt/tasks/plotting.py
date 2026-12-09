@@ -204,6 +204,9 @@ def _promote_constructor_kwargs(
     plot_type: str, constructor_kwargs: Dict[str, Any], plot_kwargs: Dict[str, Any]
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     """Move plot-type-specific options from plot() kwargs into constructor kwargs."""
+    if plot_type.lower() in _FACET_PLOT_TYPES and "resolution" in plot_kwargs:
+        constructor_kwargs["resolution"] = plot_kwargs.pop("resolution")
+
     if plot_type.lower() == "spatial_bias_scatter":
         if "cbar_label" in plot_kwargs and "cbar_label" not in constructor_kwargs:
             constructor_kwargs["cbar_label"] = plot_kwargs.pop("cbar_label")
@@ -951,10 +954,25 @@ def _generate_static_plot(
                 joint = np.isfinite(data[c1]) & np.isfinite(data[c2])
                 data = data.assign({c1: data[c1].where(joint), c2: data[c2].where(joint)})
 
+        states = plot_kwargs.pop("states", False) if plot_type.lower() in _FACET_PLOT_TYPES else False
         plot_obj = plot_class(data, **constructor_kwargs)
 
         if hasattr(plot_obj, "plot"):
             plot_obj.plot(**plot_kwargs)
+
+        if states:
+            import cartopy.feature as cfeature
+
+            # Polygon outlines include coastal edges; use internal boundary lines instead.
+            state_lines = cfeature.NaturalEarthFeature(
+                category="cultural",
+                name="admin_1_states_provinces_lines",
+                scale=plot_obj.resolution,
+            )
+            state_style = {"facecolor": "none", "edgecolor": "black", "linewidth": 0.5}
+            if isinstance(states, dict):
+                state_style.update(states)
+            plot_obj.ax.add_feature(state_lines, **state_style)
 
         if auto_title and hasattr(plot_obj, "ax") and plot_obj.ax is not None:
             merged_plot_kwargs = {**constructor_kwargs, **plot_kwargs}
