@@ -36,6 +36,7 @@ PBS and WCOSS2 are not currently supported.
 ### Generic Schedulers
 
 If you are on a platform not listed above, you can use generic scheduler modes:
+
 *   `slurm`
 *   `lsf`
 
