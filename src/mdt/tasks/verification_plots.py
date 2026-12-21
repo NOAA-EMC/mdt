@@ -142,7 +142,7 @@ def paired_frame(
         # columns. A truly incompatible label raises here instead of producing
         # a length-mismatched frame downstream.
         label, _ = xr.broadcast(data[region_var], mod_da)
-        columns["region"] = np.asarray(label.values).ravel()
+        columns["region"] = np.asarray(label.transpose(*mod_da.dims).values).ravel()
     elif region_var:
         logger.warning("Region variable '%s' is not present in the paired data; grouping is unavailable.", region_var)
 
@@ -151,11 +151,16 @@ def paired_frame(
     model_dim = model_dim or data.attrs.get("mdt_model_dim", "model")
     if isinstance(model_dim, str) and model_dim in data.dims:
         labels, _ = xr.broadcast(data[model_dim], mod_da)
-        columns["model"] = np.asarray(labels.values).ravel()
+        columns["model"] = np.asarray(labels.transpose(*mod_da.dims).values).ravel()
 
     frame = pd.DataFrame(columns)
     frame["error"] = frame["mod"] - frame["obs"]
 
+    return _sample_frame(frame, max_points, seed)
+
+
+def _sample_frame(frame: pd.DataFrame, max_points: int | None, seed: int = 0) -> pd.DataFrame:
+    """Sample a frame while retaining observations from each model."""
     if max_points is not None and len(frame) > max_points:
         if "model" in frame:
             # Sample within each model so no model is starved of points. An
@@ -375,7 +380,7 @@ def plot_radar(name: str, data: Any, kwargs: Dict[str, Any]) -> Any:
     max_points = kwargs.pop("max_points", 20_000)
     savename_template = _savename(kwargs, name)
     regions, region_var = _resolve_regions(data, kwargs)
-    frame = paired_frame(data, obs, mod, region_var, max_points=max_points)
+    frame = paired_frame(data, obs, mod, region_var)
 
     targets: List[tuple[str | None, pd.DataFrame]] = []
     if regions and "region" in frame:
@@ -390,6 +395,16 @@ def plot_radar(name: str, data: Any, kwargs: Dict[str, Any]) -> Any:
 
     saved: List[str] = []
     for label_region, subset in targets:
+        valid = np.isfinite(subset["obs"]) & np.isfinite(subset["mod"])
+        if "model" in subset:
+            for model_name, model_valid in valid.groupby(subset["model"]):
+                if not model_valid.any():
+                    logger.warning("Radar '%s': model '%s' in region '%s' has no valid paired data, skipping.", name, model_name, label_region)
+        subset = subset.loc[valid]
+        if subset.empty:
+            logger.warning("Radar '%s': region '%s' has no valid paired data, skipping.", name, label_region)
+            continue
+        subset = _sample_frame(subset, max_points)
         if "model" in subset and subset["model"].nunique() > 1:
             # One polar chart with every model as its own series: monet-plots
             # normalizes each model's metrics through compute_radar_metrics.
@@ -423,6 +438,8 @@ def plot_radar(name: str, data: Any, kwargs: Dict[str, Any]) -> Any:
         plot.close()
         saved.append(target)
         logger.info("Saved radar '%s' to %s", name, target)
+    if not saved:
+        raise ValueError(f"Radar '{name}': no valid observation/model pairs available for the requested regions.")
     return saved
 
 

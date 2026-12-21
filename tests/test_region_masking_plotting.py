@@ -86,6 +86,35 @@ def dataset_with_empty_region():
 class TestOnePlotPerRegion:
     """Test that generate_plot produces one plot per region."""
 
+    def test_multi_model_spatial_facets_are_filtered_per_region(self, mocker, dataset_with_regions):
+        """Region options are consumed before dispatching multi-model facets."""
+        data = dataset_with_regions.expand_dims(model=["first", "second"])
+        resolve = mocker.patch("mdt.tasks.region_masks.resolve_region_options")
+
+        def resolve_options(kwargs):
+            kwargs = dict(kwargs)
+            if kwargs.pop("region_mask", None):
+                kwargs["regions"] = ["North America", "Europe"]
+                kwargs["region_mask_name"] = "land"
+            return kwargs
+
+        resolve.side_effect = resolve_options
+        facet = mocker.patch("mdt.tasks.plotting._generate_facet_plot", return_value="facet")
+        results = generate_plot(
+            "map",
+            "spatial_bias_scatter",
+            data,
+            {"region_mask": "land", "savename": "map_{region}.png"},
+        )
+
+        assert results == ["facet", "facet"]
+        assert facet.call_count == 2
+        for call, region in zip(facet.call_args_list, ("North America", "Europe")):
+            _, _, filtered, _, options = call.args
+            assert set(filtered["land"].values.ravel()) == {region}
+            assert options["savename"] == f"map_{region.replace(' ', '_')}.png"
+            assert not {"region_mask", "region_mask_name", "regions"} & options.keys()
+
     def test_produces_one_result_per_region(self, mocker, dataset_with_regions):
         """When regions are specified, generate_plot returns one result per region."""
         mock_single = mocker.patch(

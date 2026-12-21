@@ -401,6 +401,33 @@ def generate_plot(
     if plot_type.lower() in VERIFICATION_PLOT_TYPES:
         return generate_verification_plot(name, plot_type, input_data, kwargs, named_inputs=named_inputs)
 
+    # Resolve and filter regions before dispatching multi-model plots so facets
+    # and overlays receive only the requested region and no region options.
+    from mdt.tasks.region_masks import resolve_region_options
+
+    kwargs = resolve_region_options(kwargs)
+    regions = kwargs.pop("regions", None)
+    region_mask_name = kwargs.pop("region_mask_name", None)
+
+    if regions:
+        if not isinstance(input_data, xr.Dataset):
+            raise ValueError("Region filtering requires an xarray Dataset.")
+        savename_template = kwargs.get("savename", f"{name}.png")
+        if "{region}" not in savename_template:
+            raise ValueError(f"Plot '{name}': savename must contain '{{region}}' placeholder when regions are specified.")
+        region_var = _find_region_variable(input_data, region_mask_name)
+        region_results = []
+        for region in regions:
+            filtered = _filter_by_region(input_data, region_var, region)
+            if _is_empty(filtered):
+                logger.warning("Plot '%s': region '%s' has no data, skipping.", name, region)
+                continue
+            region_savename = savename_template.replace("{region}", _sanitize_region_name(region))
+            region_kwargs = {**kwargs, "savename": region_savename}
+            result = generate_plot(name, plot_type, filtered, region_kwargs, track)
+            region_results.append(result)
+        return region_results
+
     model_dim = kwargs.pop("model_dim", input_data.attrs.get("mdt_model_dim", "model") if isinstance(input_data, xr.Dataset) else "model")
     if isinstance(input_data, xr.Dataset) and model_dim in input_data.dims:
         if track == "A" and plot_type.lower() in _OVERLAY_PLOT_TYPES:
@@ -423,39 +450,7 @@ def generate_plot(
                 name=f"{name}_{model}", plot_type=plot_type, input_data=input_data.sel({model_dim: model}), kwargs=model_kwargs, track=track
             )
         return results
-    # Separation of concerns: region definitions live in MONET. Resolve FIRST so
-    # an explicit `regions` list is seen (popping it early would look like
-    # "regions omitted" and expand to every region in the mask).
-    from mdt.tasks.region_masks import resolve_region_options
-
-    kwargs = resolve_region_options(kwargs)
-    regions = kwargs.pop("regions", None)
-    # Provenance-only key: must never reach a plot constructor.
-    region_mask_name = kwargs.pop("region_mask_name", None)
-
-    if regions:
-        if not isinstance(input_data, xr.Dataset):
-            raise ValueError("Region filtering requires an xarray Dataset.")
-        savename_template = kwargs.get("savename", f"{name}.png")
-        if "{region}" not in savename_template:
-            raise ValueError(f"Plot '{name}': savename must contain '{{region}}' placeholder when regions are specified.")
-        region_var = _find_region_variable(input_data, region_mask_name)
-        # No materialization here: paired data is materialized once at the
-        # pairing boundary. Nested .compute() inside a Dask worker duplicates
-        # the dataset per worker and has taken the scheduler down.
-        region_results = []
-        for region in regions:
-            filtered = _filter_by_region(input_data, region_var, region)
-            if _is_empty(filtered):
-                logger.warning("Plot '%s': region '%s' has no data, skipping.", name, region)
-                continue
-            region_savename = savename_template.replace("{region}", _sanitize_region_name(region))
-            region_kwargs = {**kwargs, "savename": region_savename}
-            result = _generate_single_plot(name, plot_type, filtered, region_kwargs, track)
-            region_results.append(result)
-        return region_results
-    else:
-        return _generate_single_plot(name, plot_type, input_data, kwargs, track)
+    return _generate_single_plot(name, plot_type, input_data, kwargs, track)
 
 
 def _generate_single_plot(
