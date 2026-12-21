@@ -109,7 +109,9 @@ class TestOnePlotPerRegion:
 
         assert results == ["facet", "facet"]
         assert facet.call_count == 2
-        for call, region in zip(facet.call_args_list, ("North America", "Europe")):
+        for call, region in zip(
+            facet.call_args_list, ("North America", "Europe"), strict=True
+        ):
             _, _, filtered, _, options = call.args
             assert set(filtered["land"].values.ravel()) == {region}
             assert options["savename"] == f"map_{region.replace(' ', '_')}.png"
