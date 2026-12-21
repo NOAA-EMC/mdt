@@ -136,11 +136,13 @@ def _second_pass_terms(data: xr.Dataset, group: Any, obs: str, mod: str, weights
     obs_da = data[obs]
     mod_da = data[mod]
     w = data[weights] if weights is not None else xr.ones_like(obs_da)
-    # Broadcast the per-group observed mean back onto the data grid. The
-    # grouped reduction dimension is named after the group coordinate, so a
-    # pointwise select maps means onto the original (time, lat, lon) grid.
-    mean_on_grid = obsbar.sel({obsbar.dims[0]: group})
-    valid = np.isfinite(obs_da) & np.isfinite(mod_da)
+    # Missing labels are excluded from the grouped index, so substitute a
+    # valid label for selection and mask those cells out of the reduction.
+    group_dim = obsbar.dims[0]
+    valid_group = group.notnull()
+    selection = group.where(valid_group, obsbar[group_dim].values[0])
+    mean_on_grid = obsbar.sel({group_dim: selection})
+    valid = np.isfinite(obs_da) & np.isfinite(mod_da) & valid_group
     a = abs(mod_da - mean_on_grid)
     b = abs(obs_da - mean_on_grid)
     fields = xr.Dataset({"ioa_den": w * (a + b) ** 2, "nse_den": w * (obs_da - mean_on_grid) ** 2})
