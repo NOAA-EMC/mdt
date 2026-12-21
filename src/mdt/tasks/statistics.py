@@ -49,7 +49,9 @@ def compute_statistics(
         Common keys: `obs_var`, `mod_var`, `weights`, `dim`.
         Requested weights are required unless `allow_unweighted_fallback=True`
         explicitly permits an unsupported metric to run unweighted. Missing
-        named weight variables always raise an error.
+        named weight variables always raise an error. Regional statistics
+        with an explicit `dim` use per-region reductions to preserve the
+        dimensions not being reduced.
 
     Returns
     -------
@@ -136,7 +138,15 @@ def compute_statistics(
         mod_var = kwargs.get("mod_var", "mod")
         weights = kwargs.get("weights")
         weights_name = weights if isinstance(weights, str) else None
-        use_grouped = backend != "per_region" and bool(derivable) and obs_var in input_data and mod_var in input_data
+        use_grouped = (
+            backend != "per_region"
+            and kwargs.get("dim") is None
+            and bool(derivable)
+            and obs_var in input_data
+            and mod_var in input_data
+        )
+        if backend != "per_region" and kwargs.get("dim") is not None:
+            logger.info("Statistics '%s': using per-region backend to honor explicit reduction dimensions.", name)
 
         all_results: Dict[str, Any] = {}
         if use_grouped:

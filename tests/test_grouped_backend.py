@@ -100,6 +100,39 @@ def test_grouped_result_keyed_by_region_label():
     assert set(got["mb"]) == {"AAA", "BBB"}
 
 
+@pytest.mark.parametrize("dim", ["time", ["time"]])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_regional_statistics_preserve_dimensions_not_reduced(dim, chunked, tmp_path):
+    """A time-only regional RMSE remains a spatial field for map plots."""
+    from mdt.tasks.statistics import compute_statistics
+
+    obs = np.zeros((2, 2, 3))
+    mod = np.array([[[1, 2, 3], [4, 5, 6]], [[3, 4, 5], [6, 7, 8]]], dtype=float)
+    labels = np.array([["AAA", "BBB", "AAA"], ["BBB", "BBB", "AAA"]])
+    ds = xr.Dataset(
+        {
+            "obs": (("time", "lat", "lon"), obs),
+            "mod": (("time", "lat", "lon"), mod),
+            "region": (("lat", "lon"), labels),
+        },
+        coords={"time": [0, 1], "lat": [10, 20], "lon": [30, 40, 50]},
+    )
+    if chunked:
+        pytest.importorskip("dask")
+        ds = ds.chunk({"time": 1, "lat": 1, "lon": 2})
+    results = compute_statistics(
+        "stats",
+        ["rmse"],
+        ds,
+        {"regions": ["AAA"], "dim": dim, "savename": str(tmp_path / "stats_{region}.csv")},
+    )
+
+    assert set(results) == {"AAA"}
+    field = results["AAA"]["rmse"]
+    expected = np.sqrt((ds["mod"].where(ds["region"].compute() == "AAA", drop=True) ** 2).mean("time"))
+    xr.testing.assert_allclose(field, expected)
+
+
 @pytest.mark.parametrize("chunked", [False, True])
 @pytest.mark.parametrize("use_flox", [False, True])
 def test_second_pass_ignores_missing_region_labels(chunked, use_flox):

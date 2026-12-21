@@ -175,6 +175,10 @@ Compute verification metrics on paired data.
 *   **`metrics`**: A list of metric names to compute (e.g., `rmse`, `bias`, `corr`).
 *   **`kwargs`**: Arguments passed to the metric functions (e.g., `obs_var`, `mod_var`).
 
+For regional statistics, an explicit `kwargs.dim` uses per-region reductions
+so dimensions not listed remain available, for example for `statsmap` plots.
+This can take longer than the grouped backend used for regional scalar scores.
+
 ```yaml
 statistics:
   airnow_stats:
