@@ -204,6 +204,9 @@ def _promote_constructor_kwargs(
     plot_type: str, constructor_kwargs: Dict[str, Any], plot_kwargs: Dict[str, Any]
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     """Move plot-type-specific options from plot() kwargs into constructor kwargs."""
+    if plot_type.lower() in _FACET_PLOT_TYPES and "resolution" in plot_kwargs:
+        constructor_kwargs["resolution"] = plot_kwargs.pop("resolution")
+
     if plot_type.lower() == "spatial_bias_scatter":
         if "cbar_label" in plot_kwargs and "cbar_label" not in constructor_kwargs:
             constructor_kwargs["cbar_label"] = plot_kwargs.pop("cbar_label")
@@ -398,6 +401,33 @@ def generate_plot(
     if plot_type.lower() in VERIFICATION_PLOT_TYPES:
         return generate_verification_plot(name, plot_type, input_data, kwargs, named_inputs=named_inputs)
 
+    # Resolve and filter regions before dispatching multi-model plots so facets
+    # and overlays receive only the requested region and no region options.
+    from mdt.tasks.region_masks import resolve_region_options
+
+    kwargs = resolve_region_options(kwargs)
+    regions = kwargs.pop("regions", None)
+    region_mask_name = kwargs.pop("region_mask_name", None)
+
+    if regions:
+        if not isinstance(input_data, xr.Dataset):
+            raise ValueError("Region filtering requires an xarray Dataset.")
+        savename_template = kwargs.get("savename", f"{name}.png")
+        if "{region}" not in savename_template:
+            raise ValueError(f"Plot '{name}': savename must contain '{{region}}' placeholder when regions are specified.")
+        region_var = _find_region_variable(input_data, region_mask_name)
+        region_results = []
+        for region in regions:
+            filtered = _filter_by_region(input_data, region_var, region)
+            if _is_empty(filtered):
+                logger.warning("Plot '%s': region '%s' has no data, skipping.", name, region)
+                continue
+            region_savename = savename_template.replace("{region}", _sanitize_region_name(region))
+            region_kwargs = {**kwargs, "savename": region_savename}
+            result = generate_plot(name, plot_type, filtered, region_kwargs, track)
+            region_results.append(result)
+        return region_results
+
     model_dim = kwargs.pop("model_dim", input_data.attrs.get("mdt_model_dim", "model") if isinstance(input_data, xr.Dataset) else "model")
     if isinstance(input_data, xr.Dataset) and model_dim in input_data.dims:
         if track == "A" and plot_type.lower() in _OVERLAY_PLOT_TYPES:
@@ -420,39 +450,7 @@ def generate_plot(
                 name=f"{name}_{model}", plot_type=plot_type, input_data=input_data.sel({model_dim: model}), kwargs=model_kwargs, track=track
             )
         return results
-    # Separation of concerns: region definitions live in MONET. Resolve FIRST so
-    # an explicit `regions` list is seen (popping it early would look like
-    # "regions omitted" and expand to every region in the mask).
-    from mdt.tasks.region_masks import resolve_region_options
-
-    kwargs = resolve_region_options(kwargs)
-    regions = kwargs.pop("regions", None)
-    # Provenance-only key: must never reach a plot constructor.
-    region_mask_name = kwargs.pop("region_mask_name", None)
-
-    if regions:
-        if not isinstance(input_data, xr.Dataset):
-            raise ValueError("Region filtering requires an xarray Dataset.")
-        savename_template = kwargs.get("savename", f"{name}.png")
-        if "{region}" not in savename_template:
-            raise ValueError(f"Plot '{name}': savename must contain '{{region}}' placeholder when regions are specified.")
-        region_var = _find_region_variable(input_data, region_mask_name)
-        # No materialization here: paired data is materialized once at the
-        # pairing boundary. Nested .compute() inside a Dask worker duplicates
-        # the dataset per worker and has taken the scheduler down.
-        region_results = []
-        for region in regions:
-            filtered = _filter_by_region(input_data, region_var, region)
-            if _is_empty(filtered):
-                logger.warning("Plot '%s': region '%s' has no data, skipping.", name, region)
-                continue
-            region_savename = savename_template.replace("{region}", _sanitize_region_name(region))
-            region_kwargs = {**kwargs, "savename": region_savename}
-            result = _generate_single_plot(name, plot_type, filtered, region_kwargs, track)
-            region_results.append(result)
-        return region_results
-    else:
-        return _generate_single_plot(name, plot_type, input_data, kwargs, track)
+    return _generate_single_plot(name, plot_type, input_data, kwargs, track)
 
 
 def _generate_single_plot(
@@ -951,10 +949,25 @@ def _generate_static_plot(
                 joint = np.isfinite(data[c1]) & np.isfinite(data[c2])
                 data = data.assign({c1: data[c1].where(joint), c2: data[c2].where(joint)})
 
+        states = plot_kwargs.pop("states", False) if plot_type.lower() in _FACET_PLOT_TYPES else False
         plot_obj = plot_class(data, **constructor_kwargs)
 
         if hasattr(plot_obj, "plot"):
             plot_obj.plot(**plot_kwargs)
+
+        if states:
+            import cartopy.feature as cfeature
+
+            # Polygon outlines include coastal edges; use internal boundary lines instead.
+            state_lines = cfeature.NaturalEarthFeature(
+                category="cultural",
+                name="admin_1_states_provinces_lines",
+                scale=plot_obj.resolution,
+            )
+            state_style = {"facecolor": "none", "edgecolor": "black", "linewidth": 0.5}
+            if isinstance(states, dict):
+                state_style.update(states)
+            plot_obj.ax.add_feature(state_lines, **state_style)
 
         if auto_title and hasattr(plot_obj, "ax") and plot_obj.ax is not None:
             merged_plot_kwargs = {**constructor_kwargs, **plot_kwargs}

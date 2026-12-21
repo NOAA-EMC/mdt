@@ -57,6 +57,17 @@ def test_paired_frame_adds_model_column():
     assert len(frame) == 2 * 60
 
 
+def test_paired_frame_aligns_model_and_region_labels():
+    """Labels follow the same dimension order as the flattened values."""
+    data = _multi_model_ds(n_side=3)
+    frame = paired_frame(data, "temperature", "TMP", "region")
+    for model in data.model.values:
+        for region in ("AAA", "BBB"):
+            subset = frame[(frame["model"] == model) & (frame["region"] == region)]
+            expected = data["TMP"].sel(model=model).where(data["region"] == region, drop=True)
+            np.testing.assert_array_equal(subset["mod"].to_numpy(), expected.values)
+
+
 def test_paired_frame_subsamples_per_model():
     """Per-model subsampling keeps every model represented."""
     frame = paired_frame(_multi_model_ds(), "temperature", "TMP", "region", max_points=20)
@@ -107,14 +118,72 @@ def test_ridgeline_renders_both_models(tmp_path):
 def test_radar_renders_one_chart_with_both_models(tmp_path):
     """Multi-model radar puts every model on a single polar axis."""
     target = tmp_path / "radar_multi.png"
+    data = _multi_model_ds()
+    data["TMP"].loc[{"model": "gcafs", "time": data.time.values[0]}] = np.nan
+    data["TMP"].loc[{"model": "gefs", "time": data.time.values[1]}] = np.inf
     saved = generate_verification_plot(
         "radar",
         "radar",
-        _multi_model_ds(),
+        data,
         {"savename": str(target), "obs_var": "temperature", "mod_var": "TMP"},
     )
     assert saved == [str(target)]
     assert target.is_file()
+
+
+def test_radar_skips_invalid_pairs_per_region_and_model(tmp_path, monkeypatch, caplog):
+    """Only finite pairs enter metrics, and models without pairs are reported."""
+    import sys
+    import types
+
+    from mdt.tasks.verification_plots import plot_radar
+
+    data = _multi_model_ds(n_side=4)
+    data["TMP"].loc[{"model": "gcafs"}] = np.nan
+    data["TMP"].loc[{"model": "gefs", "time": data.time.values[:3]}] = np.nan
+    received = []
+
+    class FakeRadar:
+        def __init__(self, *, data, **kwargs):
+            received.append(data.copy())
+            self.ax = None
+
+        def plot(self):
+            pass
+
+        def save(self, target):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "monet_plots.plots.radar", types.SimpleNamespace(RadarPlot=FakeRadar))
+    result = plot_radar(
+        "radar",
+        data,
+        {"savename": str(tmp_path / "{region}.png"), "obs_var": "temperature", "mod_var": "TMP", "regions": ["AAA", "BBB"], "max_points": 2},
+    )
+
+    assert result == [str(tmp_path / "AAA.png"), str(tmp_path / "BBB.png")]
+    assert len(received[0]) == 1
+    assert all(np.isfinite(frame[["obs", "mod"]].to_numpy()).all() for frame in received)
+    assert all(len(frame) <= 2 for frame in received)
+    assert "gcafs" in caplog.text
+    assert "no valid" in caplog.text
+
+
+def test_radar_fails_clearly_when_all_pairs_are_invalid(tmp_path, monkeypatch):
+    """No chart is reported as successfully produced without any valid pairs."""
+    import sys
+    import types
+
+    from mdt.tasks.verification_plots import plot_radar
+
+    monkeypatch.setitem(sys.modules, "monet_plots.plots.radar", types.SimpleNamespace(RadarPlot=object))
+    data = _paired_ds()
+    data["TMP"][:] = np.nan
+    with pytest.raises(ValueError, match="no valid.*pairs"):
+        plot_radar("radar", data, {"savename": str(tmp_path / "radar.png"), "obs_var": "temperature", "mod_var": "TMP"})
 
 
 def test_performance_labels_each_model(tmp_path):

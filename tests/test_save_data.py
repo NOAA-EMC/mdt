@@ -1,5 +1,8 @@
+import base64
+import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 
@@ -134,6 +137,57 @@ class TestSaveData(unittest.TestCase):
         assert ds_loaded["typeOfAerosol"].dtype != object
         # Caller's dataset unchanged.
         assert isinstance(ds["typeOfAerosol"].values.item(), Grib2Metadata)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Inline virtual ingestion requires Python 3.12+")
+def test_inline_and_virtual_chunks_round_trip(tmp_path):
+    """Preserve inline coordinates and mixed data through the Icechunk writer."""
+    icechunk = pytest.importorskip("icechunk")
+    pytest.importorskip("virtualizarr")
+    from obspec_utils.registry import ObjectStoreRegistry
+    from obstore.store import LocalStore
+    from virtualizarr import open_virtual_dataset
+    from virtualizarr.parsers import KerchunkJSONParser
+
+    source = tmp_path / "data.bin"
+    source.write_bytes(np.array([30, 40], dtype="<i4").tobytes())
+    refs = {".zgroup": '{"zarr_format": 2}', ".zattrs": "{}"}
+    for name, chunks, values in (("time", [4], [0, 1, 2, 3]), ("data", [2], [10, 20])):
+        refs[f"{name}/.zarray"] = json.dumps(
+            {
+                "zarr_format": 2,
+                "shape": [4],
+                "chunks": chunks,
+                "dtype": "<i4",
+                "compressor": None,
+                "fill_value": None,
+                "order": "C",
+                "filters": None,
+            }
+        )
+        refs[f"{name}/.zattrs"] = '{"_ARRAY_DIMENSIONS": ["time"]}'
+        refs[f"{name}/0"] = "base64:" + base64.b64encode(np.array(values, dtype="<i4").tobytes()).decode("ascii")
+    refs["data/1"] = [source.as_uri(), 0, 8]
+    manifest = tmp_path / "refs.json"
+    manifest.write_text(json.dumps({"version": 1, "refs": refs}))
+    prefix = tmp_path.as_uri() + "/"
+    registry = ObjectStoreRegistry()
+    registry.register(prefix, LocalStore(prefix=str(tmp_path)))
+    virtual = open_virtual_dataset(url=manifest.as_uri(), registry=registry, parser=KerchunkJSONParser(), loadable_variables=[])
+
+    config = icechunk.RepositoryConfig.default()
+    config.set_virtual_chunk_container(icechunk.VirtualChunkContainer(url_prefix=prefix, store=icechunk.local_filesystem_store(str(tmp_path))))
+    repo = icechunk.Repository.create(
+        icechunk.local_filesystem_storage(str(tmp_path / "icechunk")),
+        config=config,
+        authorize_virtual_chunk_access={prefix: icechunk.credentials.LocalFileSystemAccess},
+    )
+    session = repo.writable_session("main")
+    virtual.virtualize.to_icechunk(session.store)
+    session.commit("Inline and virtual reference test")
+    with xr.open_zarr(repo.readonly_session("main").store, consolidated=False, chunks=None) as result:
+        np.testing.assert_array_equal(result["time"].values, [0, 1, 2, 3])
+        np.testing.assert_array_equal(result["data"].values, [10, 20, 30, 40])
 
 
 if __name__ == "__main__":

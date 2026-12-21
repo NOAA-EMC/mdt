@@ -16,9 +16,15 @@ The Model Development Tool (MDT) runs environmental model verification workflows
 
 MDT requires Python 3.11+. We recommend using a Conda/Mamba environment.
 
+GRIB2 VirtualiZarr/Icechunk ingestion with inline references requires Python
+3.12+. The lockfile selects compatible VirtualiZarr and Icechunk 2.4.1+ versions
+on these interpreters; Python 3.11 retains the older dependencies for other uses.
+The `dask` extra also constrains Bokeh below 3.10 because the locked Distributed
+version uses the synchronous dashboard shutdown API.
+
 ```bash
 # Create and activate environment
-mamba create -n mdt -c conda-forge python=3.11 uv c-compiler cxx-compiler fortran-compiler mpich proj
+mamba create -n mdt -c conda-forge python=3.12 uv c-compiler cxx-compiler fortran-compiler mpich proj
 mamba activate mdt
 
 # Install MDT using the committed lockfile

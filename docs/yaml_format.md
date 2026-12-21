@@ -175,6 +175,10 @@ Compute verification metrics on paired data.
 *   **`metrics`**: A list of metric names to compute (e.g., `rmse`, `bias`, `corr`).
 *   **`kwargs`**: Arguments passed to the metric functions (e.g., `obs_var`, `mod_var`).
 
+For regional statistics, an explicit `kwargs.dim` uses per-region reductions
+so dimensions not listed remain available, for example for `statsmap` plots.
+This can take longer than the grouped backend used for regional scalar scores.
+
 ```yaml
 statistics:
   airnow_stats:
@@ -208,6 +212,21 @@ plots:
       savename: "cmaq_map.png"
 ```
 
+For static spatial plots (`spatial`, `spatial_bias_scatter`, and
+`spatial_contour`), set `kwargs.resolution` to `"110m"`, `"50m"` (the
+MONET-plots default), or `"10m"` to select the Natural Earth map scale.
+MDT passes this option to the plot constructor so initial map features use
+the requested scale. The matching shapefiles must be available locally
+when running without network access.
+
+For these static spatial plots, `kwargs.states: true` draws internal
+state/province boundaries using `admin_1_states_provinces_lines`, rather
+than polygon outlines that duplicate coastlines. A mapping customizes the
+line appearance, for example `states: {edgecolor: gray, linewidth: 0.5}`.
+The boundary-line shapefile at the selected resolution must also be staged.
+When regions are requested for a multi-model spatial plot, each region gets
+its own figure with one panel per model; `savename` must contain `{region}`.
+
 ### Aggregate verification figures
 
 These five types are built by `mdt.tasks.verification_plots`: MDT assembles the
@@ -225,6 +244,9 @@ Two notes that matter in practice:
 
 *   `scorecard` and `statsmap` consume **statistics results**, so their cells are
     the numbers the run already reported — no second reduction pass.
+*   `radar` discards non-finite observation/model pairs before subsampling.
+    Models or regions with no valid pairs are skipped with a warning; if none
+    remain, the plot task fails with an explicit error.
 *   `scorecard` across several variables must scale colours per column: a
     pressure RMSE of 20,000 Pa would otherwise flatten a 3 K temperature RMSE to
     a single shade.

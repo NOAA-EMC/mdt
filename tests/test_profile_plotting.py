@@ -2,9 +2,57 @@ from typing import ClassVar
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 import xarray as xr
 
 from mdt.tasks.plotting import _generate_static_plot
+
+
+@pytest.mark.parametrize("plot_type", ["spatial", "spatial_bias_scatter", "spatial_contour"])
+@pytest.mark.parametrize("resolution", ["10m", "110m", None])
+@patch("mdt.tasks.plotting._find_plot_class")
+def test_spatial_resolution_is_applied_at_construction(mock_find_plot_class, plot_type, resolution):
+    """Map features must use the requested scale before plot() is called."""
+    plot_class = mock_find_plot_class.return_value
+    kwargs = {"savename": None, "auto_title": False}
+    if resolution is not None:
+        kwargs["resolution"] = resolution
+
+    _generate_static_plot("map", plot_type, xr.Dataset(), kwargs)
+
+    expected = {} if resolution is None else {"resolution": resolution}
+    assert plot_class.call_args.kwargs == expected
+    plot_class.return_value.plot.assert_called_once_with()
+
+
+@pytest.mark.parametrize("states", [True, {"edgecolor": "gray", "linewidth": 0.5}, False])
+@patch("mdt.tasks.plotting._find_plot_class")
+def test_state_borders_use_internal_lines(mock_find_plot_class, states):
+    """State polygons must not redraw their coastal edges over coastlines."""
+    plot_class = mock_find_plot_class.return_value
+    plot_obj = plot_class.return_value
+    plot_obj.resolution = "10m"
+    _generate_static_plot(
+        "map",
+        "spatial_bias_scatter",
+        xr.Dataset(),
+        {"savename": None, "auto_title": False, "resolution": "10m", "states": states},
+    )
+
+    assert "states" not in plot_class.call_args.kwargs
+    assert "states" not in plot_obj.plot.call_args.kwargs
+    if states:
+        plot_obj.ax.add_feature.assert_called_once()
+        feature = plot_obj.ax.add_feature.call_args.args[0]
+        assert (feature.category, feature.name, feature.scale) == (
+            "cultural", "admin_1_states_provinces_lines", "10m",
+        )
+        style = plot_obj.ax.add_feature.call_args.kwargs
+        assert style["facecolor"] == "none"
+        assert style["linewidth"] == 0.5
+        assert style["edgecolor"] == ("gray" if isinstance(states, dict) else "black")
+    else:
+        plot_obj.ax.add_feature.assert_not_called()
 
 
 class DummyProfilePlot:
